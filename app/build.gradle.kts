@@ -48,8 +48,8 @@ android {
         applicationId = "com.tvmusic"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1111140
-        versionName = "0.3.40"
+        versionCode = 11111140
+        versionName = "0.3.41"
 
         vectorDrawables { useSupportLibrary = true }
 
