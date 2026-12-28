@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,6 +35,9 @@ import androidx.compose.ui.unit.sp
 /**
  * 导航与分区标题：主顶栏、页签、子页返回头栏、分区标题。
  */
+
+/** 当前选中页签的 FocusRequester 槽：内容区最顶行按 UP 时回到当前页签（而不是几何最近的页签）。 */
+val LocalActiveTabFocus = compositionLocalOf<androidx.compose.runtime.MutableState<FocusRequester?>?> { null }
 
 @Composable
 fun AppTitleBar(
@@ -59,9 +63,8 @@ fun AppTitleBar(
         // 焦点丢失到根节点时由 MainActivity 重定向回当前页签（F11）。
         TabItem("首页", "home", selected, onSelect)
         TabItem("搜索", "search", selected, onSelect)
-        TabItem("设置", "settings", selected, onSelect)
         TabItem("我的歌单", "mylist", selected, onSelect)
-        TabItem("关于", "about", selected, onSelect)
+        TabItem("设置", "settings", selected, onSelect)
     }
 }
 
@@ -74,6 +77,13 @@ private fun TabItem(
 ) {
     val isSelected = selected == key
     val fr = remember { FocusRequester() }
+    val activeSlot = LocalActiveTabFocus.current
+    DisposableEffect(fr, isSelected) {
+        if (!isSelected) return@DisposableEffect onDispose {}
+        val prev = activeSlot?.value
+        if (activeSlot != null) activeSlot.value = fr
+        onDispose { if (activeSlot != null && activeSlot.value === fr) activeSlot.value = prev }
+    }
     // 冷启动抢焦点不在这里做（FocusManager 无 hasFocus API，无法安全判断"整个焦点树无焦点"；
     // 无条件 requestFocus 是抢占式的，会抢走启动弹框的 initialFocus，2026-09-29 实测）。
     // 已上移到 MainActivity.App()：用根节点外层观察者的 hasFocus 判定全树无焦点后才抢。
@@ -147,7 +157,7 @@ fun BackTopBar(
     // （同节点挂两个 focusRequester 只有最后一个生效）。
     val backFr = remember { FocusRequester() }
     Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 8.dp),
+        modifier = modifier.fillMaxWidth().focusUpToActiveTab().padding(horizontal = 28.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {

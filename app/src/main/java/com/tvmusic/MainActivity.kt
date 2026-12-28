@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -54,6 +55,7 @@ import com.tvmusic.core.TvMusicApp
 import com.tvmusic.player.PlayerManager
 import com.tvmusic.ui.components.AppTitleBar
 import com.tvmusic.ui.components.GlassButton
+import com.tvmusic.ui.components.MiniPlayerHost
 import com.tvmusic.ui.components.tvFocus
 import com.tvmusic.ui.home.HomeScreen
 import com.tvmusic.ui.home.HomeViewModel
@@ -115,6 +117,45 @@ class MainActivity : ComponentActivity() {
         idleHandler.removeCallbacks(idleRunnable)
     }
 
+    /** 遥控器/耳机媒体键：不依赖 MediaSession 是否已连接，直接驱动播放器。 */
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                android.view.KeyEvent.KEYCODE_HEADSETHOOK -> {
+                    PlayerManager.playPause()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    PlayerManager.resume()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_PAUSE,
+                android.view.KeyEvent.KEYCODE_MEDIA_STOP -> {
+                    PlayerManager.pause()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    PlayerManager.next()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    PlayerManager.prev()
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    PlayerManager.seekRelative(10_000)
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    PlayerManager.seekRelative(-10_000)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     @Composable
     fun App() {
         val navController = rememberNavController()
@@ -127,7 +168,6 @@ class MainActivity : ComponentActivity() {
             "search" -> "search"
             "settings" -> "settings"
             "mylist" -> "mylist"
-            "about" -> "about"
             "home", null -> "home"
             // 二级/详情页（recommend/toplist/sheet/player）不高亮任何页签
             else -> ""
@@ -139,8 +179,13 @@ class MainActivity : ComponentActivity() {
         val focusFallback = androidx.compose.runtime.remember {
             androidx.compose.runtime.mutableStateOf<androidx.compose.ui.focus.FocusRequester?>(null)
         }
+        // 当前选中页签的 FocusRequester 槽：内容区最顶行按 UP 回当前页签
+        val activeTabFocus = androidx.compose.runtime.remember {
+            androidx.compose.runtime.mutableStateOf<androidx.compose.ui.focus.FocusRequester?>(null)
+        }
         androidx.compose.runtime.CompositionLocalProvider(
-            com.tvmusic.ui.components.LocalFocusFallback provides focusFallback
+            com.tvmusic.ui.components.LocalFocusFallback provides focusFallback,
+            com.tvmusic.ui.components.LocalActiveTabFocus provides activeTabFocus
         ) {
         // 主界面按返回：弹退出确认，避免遥控器返回键一按就直接退出应用
         val showExitDialog = androidx.compose.runtime.remember {
@@ -204,6 +249,8 @@ class MainActivity : ComponentActivity() {
                 .fillMaxSize()
         ) {
          Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            // 播放页全屏沉浸：顶栏不参与组合，避免被播放页背景盖住后仍可被焦点导航命中（隐藏页签抢焦点）
+            if (route != "player") {
             AppTitleBar(
                 selected = tabKey,
                 onSelect = { key ->
@@ -218,20 +265,27 @@ class MainActivity : ComponentActivity() {
                         "search" -> navController.navigate("search") { launchSingleTop = true }
                         "settings" -> navController.navigate("settings") { launchSingleTop = true }
                         "mylist" -> navController.navigate("mylist") { launchSingleTop = true }
-                        "about" -> navController.navigate("about") { launchSingleTop = true }
                     }
                 }
             )
+            }
 
                             Box(Modifier.weight(1f).fillMaxWidth()) {
                 // 进出场过渡：页面切换不再硬切，遥控器操作有明确的视觉反馈
                 NavHost(
                     navController,
                     startDestination = "home",
-                    enterTransition = { slideInHorizontally(initialOffsetX = { it / 4 }) + fadeIn() },
-                    exitTransition = { fadeOut() },
-                    popEnterTransition = { fadeIn() },
-                    popExitTransition = { slideOutHorizontally(targetOffsetX = { it / 4 }) + fadeOut() }
+                    // 页面切换用短 tween（220ms）替代默认 spring：低配 TV 上更跟手、不掉帧
+                    enterTransition = {
+                        slideInHorizontally(initialOffsetX = { it / 4 }, animationSpec = tween(220)) +
+                            fadeIn(animationSpec = tween(220))
+                    },
+                    exitTransition = { fadeOut(animationSpec = tween(160)) },
+                    popEnterTransition = { fadeIn(animationSpec = tween(220)) },
+                    popExitTransition = {
+                        slideOutHorizontally(targetOffsetX = { it / 4 }, animationSpec = tween(220)) +
+                            fadeOut(animationSpec = tween(220))
+                    }
                 ) {
                     composable("home") {
                         val vm = com.tvmusic.ui.home.rememberVm { HomeViewModel(app) }
@@ -336,33 +390,18 @@ class MainActivity : ComponentActivity() {
                         val vm = com.tvmusic.ui.home.rememberVm { SettingsViewModel(app) }
                         SettingsScreen(viewModel = vm)
                     }
-                    composable("about") {
-                        com.tvmusic.ui.about.AboutScreen()
-                    }
                 }
 
                 }
 
-            // 迷你播放条：同上，订阅粒度收敛到本作用域（标题栏/NavHost 不再每秒重组）
-            if (route != "player") {
-                val ps by com.tvmusic.player.PlayerManager.uiState.collectAsState()
-                if (ps.current != null) {
-                    MiniPlayerBar(
-                        entry = ps.current!!,
-                        isPlaying = ps.isPlaying,
-                        positionMs = ps.positionMs,
-                        durationMs = ps.durationMs,
-                        lyricLine = ps.lrcLines.getOrNull(ps.lrcIndex)?.text ?: "",
-                        sourceLabel = ps.sourceLabel,
-                        onPrev = { PlayerManager.prev() },
-                        onToggle = { PlayerManager.playPause() },
-                        onNext = { PlayerManager.next() },
-                        onClick = {
-                            navController.navigate("player") { launchSingleTop = true }
-                        }
-                    )
+            // 迷你播放条：订阅收敛到独立 composable 内部——uiState 每秒刷新只重组
+            // MiniPlayerHost 自身，不再让 App()/AppTitleBar/NavHost 跟着每秒重组。
+            MiniPlayerHost(
+                visible = route != "player",
+                onOpenPlayer = {
+                    navController.navigate("player") { launchSingleTop = true }
                 }
-            }
+            )
         }
 
         // P0-8：上次异常退出提示（崩溃日志只写不读 → 开发者永远拿不到）。
@@ -397,223 +436,54 @@ class MainActivity : ComponentActivity() {
 
         // 退出确认对话框：全站统一 ModalCard 风格
         if (showExitDialog.value) {
-            // 弹层打开时返回键先关弹层（后注册的 BackHandler 优先处理）
-            androidx.activity.compose.BackHandler { showExitDialog.value = false }
-            com.tvmusic.ui.components.ModalCard(
-                title = "退出应用",
-                subtitle = "确定要退出 MusicFree TV 吗？退出后播放也会停止。",
+            com.tvmusic.ui.components.ExitConfirmDialog(
                 onDismiss = { showExitDialog.value = false },
-                // 初始焦点直接给「退出」按钮：焦点停在弹层容器上时按 OK 无反应、
-                // 也看不到焦点框，正是"没有聚焦退出按钮"的根因。
-                initialFocus = exitButtonFocus,
-                bottomBar = {
-                    Spacer(Modifier.weight(1f))
-                    com.tvmusic.ui.components.DialogTextButton("取消", { showExitDialog.value = false })
-                    com.tvmusic.ui.components.DialogTextButton(
-                        "退出",
-                        onClick = {
-                            showExitDialog.value = false
-                            // 先无条件暂停：ExoPlayer 由 PlayerManager 单例持有，
-                            // 仅 stopService 不会停播，进程存活时音频会继续放（与提示文案矛盾）
-                            com.tvmusic.player.PlayerManager.pause()
-                            // 先解绑会话控制器：bound service 不解绑会保住进程，stopService 也无效
-                            com.tvmusic.player.PlayerManager.disconnectSession()
-                            context.stopService(
-                                android.content.Intent(context, com.tvmusic.player.PlaybackService::class.java)
-                            )
-                            context.stopService(
-                                android.content.Intent(context, com.tvmusic.remote.RemoteConfigService::class.java)
-                            )
-                            (context as? android.app.Activity)?.finishAffinity()
-                        },
-                        textColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.focusRequester(exitButtonFocus)
+                onExit = {
+                    showExitDialog.value = false
+                    // 先无条件暂停：ExoPlayer 由 PlayerManager 单例持有，
+                    // 仅 stopService 不会停播，进程存活时音频会继续放（与提示文案矛盾）
+                    com.tvmusic.player.PlayerManager.pause()
+                    // 先解绑会话控制器：bound service 不解绑会保住进程，stopService 也无效
+                    com.tvmusic.player.PlayerManager.disconnectSession()
+                    context.stopService(
+                        android.content.Intent(context, com.tvmusic.player.PlaybackService::class.java)
                     )
-                }
-            ) {}
+                    context.stopService(
+                        android.content.Intent(context, com.tvmusic.remote.RemoteConfigService::class.java)
+                    )
+                    (context as? android.app.Activity)?.finishAffinity()
+                },
+                initialFocus = exitButtonFocus
+            )
         }
 
         // P0-8：崩溃提示弹层。日志只留在本机 filesDir/crash，需用户选择"保留待导出"
         // 或直接清除；确认后写 ack 标记，之后不再打扰。
         if (crashPrompt.value.isNotEmpty()) {
-            androidx.activity.compose.BackHandler { crashPrompt.value = emptyList() }
-            com.tvmusic.ui.components.ModalCard(
-                title = "上次异常退出",
-                subtitle = "检测到 ${crashPrompt.value.size} 份崩溃记录（${crashPrompt.value.first()} 等）。" +
-                    "日志只保存在本机，可在「远程管理」用浏览器打开 /api/diag/export 下载。",
+            com.tvmusic.ui.components.CrashPromptDialog(
+                crashes = crashPrompt.value,
                 onDismiss = {
                     com.tvmusic.core.CrashReporter.markPromptHandled(
                         context.applicationContext as android.app.Application
                     )
                     crashPrompt.value = emptyList()
                 },
-                initialFocus = crashKeepFocus,
-                bottomBar = {
-                    Spacer(Modifier.weight(1f))
-                    com.tvmusic.ui.components.DialogTextButton("清除记录", {
-                        val application = context.applicationContext as android.app.Application
-                        com.tvmusic.core.CrashReporter.clearAll(application)
-                        com.tvmusic.core.CrashReporter.markPromptHandled(application)
-                        crashPrompt.value = emptyList()
-                    })
-                    com.tvmusic.ui.components.DialogTextButton(
-                        "保留待导出",
-                        onClick = {
-                            com.tvmusic.core.CrashReporter.markPromptHandled(
-                                context.applicationContext as android.app.Application
-                            )
-                            crashPrompt.value = emptyList()
-                        },
-                        textColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.focusRequester(crashKeepFocus)
-                    )
-                }
-            ) {}
-        }
-        }
-    }
-}
-
-@Composable
-private fun MiniPlayerBar(
-    entry: com.tvmusic.player.QueueEntry,
-    isPlaying: Boolean,
-    positionMs: Long,
-    durationMs: Long,
-    lyricLine: String,
-    sourceLabel: String? = null,
-    onPrev: () -> Unit,
-    onToggle: () -> Unit,
-    onNext: () -> Unit,
-    onClick: () -> Unit
-) {
-    val primary = MaterialTheme.colorScheme.primary
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.96f))
-    ) {
-        // 顶部细分割线 + 进度
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(androidx.compose.ui.graphics.Color(0x1FFFFFFF))
-        )
-        androidx.compose.material3.LinearProgressIndicator(
-            progress = { if (durationMs > 0) positionMs.toFloat() / durationMs else 0f },
-            modifier = Modifier.fillMaxWidth().height(3.dp),
-            color = primary,
-            trackColor = androidx.compose.ui.graphics.Color(0x22FFFFFF)
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 10.dp)
-                // 整行点击进入播放器页（pointerInput 不注册焦点，不干扰遥控 OK 键在
-                // 操控按钮间的移动）；⏮/⏯/⏭ 按钮自身的 clickable 会消费各自点击，
-                // 不会冒泡触发本 tap——只有按钮以外的区域（来源标签/封面/歌名/歌词行）
-                // 点击才进入播放页。
-                .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onClick() })
+                onClear = {
+                    val application = context.applicationContext as android.app.Application
+                    com.tvmusic.core.CrashReporter.clearAll(application)
+                    com.tvmusic.core.CrashReporter.markPromptHandled(application)
+                    crashPrompt.value = emptyList()
                 },
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // 最左：来源标签（插件名 · 歌单名，两行小字靠右贴近封面；无来源时占位保持布局平衡）
-            val srcParts = sourceLabel?.split(" · ", limit = 2)
-            Column(
-                modifier = Modifier.width(150.dp),
-                horizontalAlignment = Alignment.End
-            ) {
-                Text(
-                    text = srcParts?.getOrNull(0) ?: "　",
-                    color = primary,
-                    fontSize = 12.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.End
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = srcParts?.getOrNull(1) ?: "　",
-                    color = androidx.compose.ui.graphics.Color(0x99FFFFFF),
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.End
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-
-            // 左：封面（点击进入播放器）
-            com.tvmusic.ui.components.Artwork(
-                entry.artwork,
-                Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .tvFocus(circle = true)
-                    .clickable(onClick = onClick)
+                onKeep = {
+                    com.tvmusic.core.CrashReporter.markPromptHandled(
+                        context.applicationContext as android.app.Application
+                    )
+                    crashPrompt.value = emptyList()
+                },
+                initialFocus = crashKeepFocus
             )
-
-            // 中：歌名 + 当前歌词行（固定宽度，整体随左右一起居中）
-            Column(
-                modifier = Modifier
-                    .width(360.dp)
-                    .padding(horizontal = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = entry.title.ifBlank { "未知歌曲" },
-                    color = androidx.compose.ui.graphics.Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = lyricLine.ifBlank {
-                        if (isPlaying) entry.artist.ifBlank { "正在播放" } else "已暂停"
-                    },
-                    color = if (lyricLine.isNotBlank()) com.tvmusic.ui.theme.LyricSettings.parseColor()
-                    else androidx.compose.ui.graphics.Color(0xAAFFFFFF),
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // 右：操作按钮（玻璃胶囊，播放键大一圈）
-            MiniControl("⏮", desc = "上一首", onClick = onPrev)
-            GlassButton(
-                onClick = onToggle,
-                modifier = Modifier
-                    .padding(horizontal = 10.dp)
-                    .size(56.dp)
-                    .semantics { contentDescription = if (isPlaying) "暂停" else "播放" },
-                contentPadding = PaddingValues(0.dp)
-            ) { _ ->
-                Text(
-                    if (isPlaying) "⏸" else "▶",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 24.sp
-                )
-            }
-            MiniControl("⏭", desc = "下一首", onClick = onNext)
+        }
         }
     }
-}
-
-@Composable
-private fun MiniControl(symbol: String, desc: String, onClick: () -> Unit) {
-    GlassButton(
-        onClick = onClick,
-        modifier = Modifier
-            .size(48.dp)
-            .semantics { contentDescription = desc },
-        contentPadding = PaddingValues(0.dp)
-    ) { _ -> Text(symbol, color = androidx.compose.ui.graphics.Color.White, fontSize = 24.sp) }
 }
 }

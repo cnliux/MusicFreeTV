@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -119,20 +120,24 @@ class SheetViewModel(private val app: TvMusicApp) : ViewModel() {
                 .ifBlank { item.optString("avatar", "") }
             // 条目自带 musicList（少数搜索结果直接内嵌）
             item.optJSONArray("musicList")?.let { arr ->
-                val list = arr.toObjectList()
+                val list = withContext(Dispatchers.Default) {
+                    dedupMusic(arr.toObjectList())
+                }
                 if (list.isNotEmpty()) {
-                    _entries.value = dedupMusic(list)
+                    _entries.value = list
                     _hasMore.value = false
                     _loading.value = false
                     return@launch
                 }
             }
-            val page = fetchPage(nextPage)
+            // 解析/去重放 Default：上千首的歌单在主线程做 JSON 遍历与去重会卡住界面
+            val page = withContext(Dispatchers.Default) { fetchPage(nextPage) }
             if (page == null) {
                 _error.value = "无法解析详情内容（可能需要配置用户变量、插件不支持或已失效）"
             } else {
                 applyHeader(page.header)
-                _entries.value = dedupMusic(page.music)
+                val deduped = withContext(Dispatchers.Default) { dedupMusic(page.music) }
+                _entries.value = deduped
                 _hasMore.value = !page.isEnd && page.music.isNotEmpty()
                 if (_hasMore.value) nextPage += 1
             }
@@ -147,10 +152,13 @@ class SheetViewModel(private val app: TvMusicApp) : ViewModel() {
         viewModelScope.launch {
             _loadingMore.value = true
             try {
-                val page = fetchPage(pageNo)
+                val page = withContext(Dispatchers.Default) { fetchPage(pageNo) }
                 if (page != null) {
                     applyHeader(page.header)
-                    _entries.value = dedupMusic(_entries.value + page.music)
+                    val merged = withContext(Dispatchers.Default) {
+                        dedupMusic(_entries.value + page.music)
+                    }
+                    _entries.value = merged
                     _hasMore.value = !page.isEnd && page.music.isNotEmpty()
                     if (_hasMore.value) nextPage = pageNo + 1
                     _error.value = null
@@ -165,10 +173,18 @@ class SheetViewModel(private val app: TvMusicApp) : ViewModel() {
         }
     }
 
+    /** 当前 entries 对应的播放队列缓存：同一歌单反复点歌不再每次重建上千个 QueueEntry。 */
+    private var cachedQueueFor: List<JSONObject>? = null
+    private var cachedQueue: List<QueueEntry>? = null
+
     fun play(index: Int) {
         val list = _entries.value
         if (index !in list.indices) return
-        val queue = list.map { QueueEntry(it.optString("platform", plugin), it) }
+        val queue = if (cachedQueueFor === list && cachedQueue != null) cachedQueue!! else
+            list.map { QueueEntry(it.optString("platform", plugin), it) }.also {
+                cachedQueueFor = list
+                cachedQueue = it
+            }
         PlayerManager.play(
             plugin, queue[index], queue, index,
             source = "$plugin · ${_title.value.ifBlank { "歌单" }}"

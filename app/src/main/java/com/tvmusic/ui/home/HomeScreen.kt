@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -84,14 +85,10 @@ fun HomeScreen(
     // 变大触发的回归，2026-09-29 真机实测）。这里在弹框移除后延迟一拍，
     // 主动把焦点送回当前页面注册的兜底目标（主页=当前页签）。
     val resumeFallbackTarget = com.tvmusic.ui.components.LocalFocusFallback.current?.value
-    androidx.compose.runtime.LaunchedEffect(resumeDismissed) {
-        if (resumeDismissed) {
-            kotlinx.coroutines.delay(150)
-            try {
-                resumeFallbackTarget?.requestFocus()
-            } catch (_: IllegalStateException) {
-            }
-        }
+    val restoreFocus = com.tvmusic.ui.components.rememberModalFocusReturn()
+    fun dismissResume() {
+        resumeDismissed = true
+        restoreFocus(resumeFallbackTarget)
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -214,7 +211,7 @@ fun HomeScreen(
 
     // 继续播放确认：全站统一 ModalCard 风格（覆盖在首页之上）
     if (resumeAvailable && !resumeDismissed) {
-        androidx.activity.compose.BackHandler { resumeDismissed = true }
+        androidx.activity.compose.BackHandler { dismissResume() }
         // 初始焦点给「继续播放」按钮：不传 initialFocus 时 ModalCard 回退到容器，
         // 容器 focusable 但不可点击——OK 键无反应、也看不到焦点框（2026-09-29 实测）。
         val resumeButtonFocus = androidx.compose.runtime.remember {
@@ -223,15 +220,15 @@ fun HomeScreen(
         com.tvmusic.ui.components.ModalCard(
             title = "继续播放",
             subtitle = "检测到上次未播完的内容，是否从上次进度继续播放？",
-            onDismiss = { resumeDismissed = true },
+            onDismiss = { dismissResume() },
             initialFocus = resumeButtonFocus,
             bottomBar = {
                 Spacer(Modifier.weight(1f))
-                com.tvmusic.ui.components.DialogTextButton("取消", { resumeDismissed = true })
+                com.tvmusic.ui.components.DialogTextButton("取消", { dismissResume() })
                 com.tvmusic.ui.components.DialogTextButton(
                     "继续播放",
                     onClick = {
-                        resumeDismissed = true
+                        dismissResume()
                         PlayerManager.resumePlayback()
                     },
                     textColor = MaterialTheme.colorScheme.primary,
@@ -368,38 +365,90 @@ private fun OperationsRow(
     onOpenTopList: () -> Unit,
     onOpenMyList: () -> Unit
 ) {
-    Row(
-        // 高度取本行最高子项（IntrinsicSize.Min）并让三个入口 fillMaxHeight：
-        // 副标题换行曾让「推荐歌单」比「排行榜」高出一截，三者必须等大等宽
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(horizontal = 28.dp, vertical = 8.dp),
+            .padding(horizontal = 28.dp, vertical = 8.dp)
+    ) {
+        val compact = maxWidth < 900.dp
+        if (compact) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OperationsEntries(
+                    modifier = Modifier.fillMaxWidth(),
+                    onOpenRecommend = onOpenRecommend,
+                    onOpenTopList = onOpenTopList,
+                    onOpenMyList = onOpenMyList
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RefreshButton(loading, onRefresh)
+                    SectionCountText(loading, count)
+                }
+            }
+        } else {
+            Row(
+                // 高度取本行最高子项（IntrinsicSize.Min）并让三个入口 fillMaxHeight：
+                // 副标题换行曾让「推荐歌单」比「排行榜」高出一截，三者必须等大等宽
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OperationsEntries(
+                    modifier = Modifier.weight(1f),
+                    onOpenRecommend = onOpenRecommend,
+                    onOpenTopList = onOpenTopList,
+                    onOpenMyList = onOpenMyList
+                )
+                RefreshButton(loading, onRefresh)
+                SectionCountText(loading, count)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OperationsEntries(
+    modifier: Modifier = Modifier,
+    onOpenRecommend: () -> Unit,
+    onOpenTopList: () -> Unit,
+    onOpenMyList: () -> Unit
+) {
+    Row(
+        modifier = modifier.height(IntrinsicSize.Min),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         ActionEntry("🔥", "推荐歌单", "按标签发现好歌单", Modifier.weight(1f).fillMaxHeight(), onOpenRecommend)
         ActionEntry("🏆", "排行榜", "各平台权威榜单", Modifier.weight(1f).fillMaxHeight(), onOpenTopList)
         ActionEntry("📻", "我的歌单", "历史 / 收藏", Modifier.weight(1f).fillMaxHeight(), onOpenMyList)
-        // 刷新按钮：使用 GlassButton 统一风格
-        GlassButton(
-            onClick = onRefresh,
-            modifier = Modifier.heightIn(min = 48.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-        ) { _ ->
-            Text(
-                if (loading) "⟳ 刷新…" else "⟳ 刷新",
-                color = MaterialTheme.colorScheme.primary,
-                fontSize = 14.sp
-            )
-        }
-        // 板块数
+    }
+}
+
+@Composable
+private fun RefreshButton(loading: Boolean, onRefresh: () -> Unit) {
+    GlassButton(
+        onClick = onRefresh,
+        modifier = Modifier.heightIn(min = 48.dp),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) { _ ->
         Text(
-            if (loading) "加载中…" else "$count 个板块",
-            fontSize = 13.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            if (loading) "⟳ 刷新…" else "⟳ 刷新",
+            color = MaterialTheme.colorScheme.primary,
+            fontSize = 14.sp
         )
     }
+}
+
+@Composable
+private fun SectionCountText(loading: Boolean, count: Int) {
+    Text(
+        if (loading) "加载中…" else "$count 个板块",
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 @Composable

@@ -49,22 +49,26 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 import com.tvmusic.ui.components.ModalVisibility
 
-/** 关于页：开源声明、免责声明与检查更新。 */
+/** 关于内容：开源声明、免责声明与检查更新（嵌入设置页「关于」分类）。 */
 @Composable
-fun AboutScreen() {
+fun AboutSection(
+    modifier: Modifier = Modifier,
+    updateFocusRequester: androidx.compose.ui.focus.FocusRequester? = null
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // 升级下载专用：应用级作用域，离开"关于"页不取消（compositionScope 会）
     val appScope = (context.applicationContext as com.tvmusic.core.TvMusicApp).appScope
     var update by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
     var dialogVisible by remember { mutableStateOf(false) }
+    val updateFocus = updateFocusRequester ?: remember { androidx.compose.ui.focus.FocusRequester() }
+    val restoreFocus = com.tvmusic.ui.components.rememberModalFocusReturn()
 
-    Box(Modifier.fillMaxSize()) {
+    Box(modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 64.dp, vertical = 32.dp),
+                .fillMaxWidth()
+                .padding(horizontal = 32.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Logo 占位：渐变圆形
@@ -92,6 +96,7 @@ fun AboutScreen() {
 
             UpdateButton(
                 state = update,
+                modifier = Modifier.focusRequester(updateFocus),
                 onClick = {
                     when (val s = update) {
                         is UpdateState.Checking -> Unit
@@ -164,11 +169,17 @@ fun AboutScreen() {
             ModalCard(
                 title = "发现新版本",
                 subtitle = "v${found?.version}（当前 v${BuildConfig.VERSION_NAME}）",
-                onDismiss = { dialogVisible = false },
+                onDismiss = {
+                    dialogVisible = false
+                    restoreFocus(updateFocus)
+                },
                 initialFocus = foundDialogFocus,
                 bottomBar = {
                     androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    DialogTextButton("取消", { dialogVisible = false })
+                    DialogTextButton("取消", {
+                        dialogVisible = false
+                        restoreFocus(updateFocus)
+                    })
                     DialogTextButton(
                         "下载更新",
                         onClick = {
@@ -178,7 +189,13 @@ fun AboutScreen() {
                             found?.let {
                                 update = UpdateState.Downloading(it.version, 0)
                                 // 下载挂应用级作用域：离开本页协程不取消，"后台下载"才名副其实
-                                UpdateChecker.downloadApkAsync(appScope, context, it.version, onState = { s -> update = s })
+                                UpdateChecker.downloadApkAsync(appScope, context, it.version, onState = { s ->
+                                    update = s
+                                    if (s is UpdateState.Ready) {
+                                        dialogVisible = false
+                                        restoreFocus(updateFocus)
+                                    }
+                                })
                             }
                         },
                         textColor = MaterialTheme.colorScheme.primary,
@@ -191,13 +208,19 @@ fun AboutScreen() {
             ModalCard(
                 title = "正在下载更新",
                 subtitle = "v${downloading?.version} · ${downloading?.progress ?: 0}%",
-                onDismiss = { dialogVisible = false },
+                onDismiss = {
+                    dialogVisible = false
+                    restoreFocus(updateFocus)
+                },
                 initialFocus = downloadingDialogFocus,
                 bottomBar = {
                     androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
                     DialogTextButton(
                         "后台下载",
-                        { dialogVisible = false },
+                        {
+                            dialogVisible = false
+                            restoreFocus(updateFocus)
+                        },
                         modifier = Modifier.focusRequester(downloadingDialogFocus)
                     )
                 }
@@ -207,18 +230,31 @@ fun AboutScreen() {
             ModalCard(
                 title = "下载失败",
                 subtitle = dlFailed?.message,
-                onDismiss = { dialogVisible = false },
+                onDismiss = {
+                    dialogVisible = false
+                    restoreFocus(updateFocus)
+                },
                 initialFocus = failedDialogFocus,
                 bottomBar = {
                     androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    DialogTextButton("取消", { dialogVisible = false; update = UpdateState.Idle })
+                    DialogTextButton("取消", {
+                        dialogVisible = false
+                        update = UpdateState.Idle
+                        restoreFocus(updateFocus)
+                    })
                     DialogTextButton(
                         "重试",
                         onClick = {
                             // 同「下载更新」：保持弹框可见，进度弹框立即接管
                             dlFailed?.let {
                                 update = UpdateState.Downloading(it.version, 0)
-                                UpdateChecker.downloadApkAsync(appScope, context, it.version, onState = { s -> update = s })
+                                UpdateChecker.downloadApkAsync(appScope, context, it.version, onState = { s ->
+                                    update = s
+                                    if (s is UpdateState.Ready) {
+                                        dialogVisible = false
+                                        restoreFocus(updateFocus)
+                                    }
+                                })
                             }
                         },
                         textColor = MaterialTheme.colorScheme.primary,
@@ -232,7 +268,7 @@ fun AboutScreen() {
 
 /** 检查更新按钮：随状态切换文案。 */
 @Composable
-private fun UpdateButton(state: UpdateState, onClick: () -> Unit) {
+private fun UpdateButton(state: UpdateState, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val label = when (state) {
         is UpdateState.Idle, is UpdateState.Failed, is UpdateState.DownloadFailed -> "检查更新"
         is UpdateState.Checking -> "正在检查…"
@@ -242,7 +278,7 @@ private fun UpdateButton(state: UpdateState, onClick: () -> Unit) {
     }
     GlassButton(
         onClick = onClick,
-        modifier = Modifier.padding(top = 18.dp),
+        modifier = modifier.padding(top = 18.dp),
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
     ) { _ ->
         Text(label, color = MaterialTheme.colorScheme.primary, fontSize = 18.sp)

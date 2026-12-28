@@ -122,6 +122,7 @@ fun MediaCard(
         Text(
             text = title,
             fontSize = 14.sp,
+            lineHeight = 18.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurface,
@@ -130,68 +131,12 @@ fun MediaCard(
         Text(
             text = subtitle,
             fontSize = 12.sp, // M11：TV 10 英尺可读性，辅助信息不低于 12sp
+            lineHeight = 16.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 2.dp, start = 2.dp, end = 2.dp)
         )
-    }
-}
-
-/** 歌曲行：序号 + 曲名 + 歌手 + 专辑 + 可选行尾操作。 */
-@Composable
-fun MusicRow(
-    index: Int,
-    title: String,
-    artist: String,
-    album: String,
-    onClick: () -> Unit,
-    /** 行尾附加操作（如收藏按钮）；null 时不占位。 */
-    trailing: (@Composable RowScope.() -> Unit)? = null
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .tvFocus(shapeOverride = RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = (index + 1).toString().padStart(2, '0'),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 14.sp,
-            modifier = Modifier.width(36.dp)
-        )
-        Text(
-            text = title,
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 16.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(end = 16.dp)
-        )
-        Text(
-            text = artist,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 14.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            // weight(fill=false)：宽屏最多 180dp 等比列，窄窗按比例收缩不再溢出裁切
-            modifier = Modifier.weight(1.1f, fill = false).padding(end = 16.dp)
-        )
-        Text(
-            text = album,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 14.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).padding(end = 16.dp)
-        )
-        if (trailing != null) trailing()
     }
 }
 
@@ -209,16 +154,13 @@ fun PluginTabRow(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    LazyRow(
-        modifier = modifier,
+    ChipRow(
+        modifier = modifier.focusUpToActiveTab(),
         contentPadding = PaddingValues(horizontal = 28.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        items(
-            items = plugins,
-            key = { "${it.info?.platform ?: "null"}_${it.name}" }
-        ) { rec ->
-            val platform = rec.info?.platform ?: return@items
+        plugins.forEach { rec ->
+            val platform = rec.info?.platform ?: return@forEach
             FilterChip(
                 label = rec.name,
                 selected = platform == selectedPlatform,

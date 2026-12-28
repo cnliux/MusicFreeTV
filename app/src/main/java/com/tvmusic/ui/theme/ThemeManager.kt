@@ -17,6 +17,10 @@ import kotlinx.coroutines.flow.asStateFlow
 data class ThemeTokens(
     /** 卡片/控件圆角 */
     val radius: Dp = 12.dp,
+    /** 弹层圆角 */
+    val dialogRadius: Dp = 14.dp,
+    /** 列表行圆角 */
+    val rowRadius: Dp = 8.dp,
     /** D-pad 聚焦缩放倍数（focusBrightnessOnly=true 时忽略） */
     val focusScale: Float = 1.08f,
     /** 焦点边框颜色 */

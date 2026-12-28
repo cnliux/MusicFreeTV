@@ -207,7 +207,7 @@ class PluginRuntime private constructor(
      * P0-7：跳过 poisoned 引擎（JS 线程被插件死循环占死），粘性 lane 中毒时先尝试重建；
      * 全池都中毒（设备极差/中断能力缺失）才退而复用 0 号，把错误如实报给调用方。
      */
-    private fun acquireLane(platform: String): Int = synchronized(laneLock) {
+    private fun acquireLane(platform: String, allowExpand: Boolean = true): Int = synchronized(laneLock) {
         var lane = platformLane[platform]
         // 并行路径不占用主引擎：搜索中毒不能拖死播放/详情。仅一台引擎时才退回 0。
         if (lane != null && lane == 0 && lanes.size > 1) {
@@ -237,7 +237,10 @@ class PluginRuntime private constructor(
                 idle >= 0 -> idle
                 else -> {
                     var picked = -1
-                    if (lanes.size < maxLanes) {
+                    // 后台/换源/预加载类调用不允许懒扩容：新建 QuickJS 引擎要同步求值
+                    // 数 MB 的 bootstrap/解析库（低配 TV 上数秒）且全程持 laneLock，
+                    // 会把正在进行的播放解析一起卡住；宁可等现有 lane 空出来。
+                    if (allowExpand && lanes.size < maxLanes) {
                         picked = createLaneLocked()
                     }
                     if (picked < 0) picked = best
@@ -477,16 +480,21 @@ class PluginRuntime private constructor(
         true
     }
 
-    suspend fun hasPlugin(platform: String): Boolean = withContext(Dispatchers.IO) {
-        // 逐 lane 探测（0 号即主引擎）：某台引擎 poisoned 时先重建再试，
-        // 避免"主引擎坏过一次就永远报插件没装上"。
-        for (i in lanes.indices) {
-            val engine = healthyLaneOrNull(i) ?: continue
-            if (runCatching { engine.hasPlugin(platform) }.getOrDefault(false)) {
-                return@withContext true
+    suspend fun hasPlugin(platform: String): Boolean {
+        // 快路径：已注册到任一 lane 的记账集合里直接为真，免去每次探测都跨线程进 JS 引擎。
+        // 集合由 laneLock 保护（loadPlugin/registerPrimary/ensureRegistered 写入）。
+        if (synchronized(laneLock) { laneRegistered.any { platform in it } }) return true
+        return withContext(Dispatchers.IO) {
+            // 逐 lane 探测（0 号即主引擎）：某台引擎 poisoned 时先重建再试，
+            // 避免"主引擎坏过一次就永远报插件没装上"。
+            for (i in lanes.indices) {
+                val engine = healthyLaneOrNull(i) ?: continue
+                if (runCatching { engine.hasPlugin(platform) }.getOrDefault(false)) {
+                    return@withContext true
+                }
             }
+            false
         }
-        false
     }
 
     /**
@@ -507,18 +515,31 @@ class PluginRuntime private constructor(
             // 表现为「启动早期插件明明在、推荐/排行榜全显示未提供」。
             val primary = healthyLaneOrNull(0)
             if (primary != null && runCatching { primary.hasPlugin(platform) }.getOrDefault(false)) {
-                return@withContext runCatching { primary.hasMethod(platform, method) }.getOrDefault(false)
+                val r = runCatching { primary.hasMethod(platform, method) }
+                if (r.isSuccess) {
+                    val yes = r.getOrDefault(false)
+                    methodCache[key] = yes
+                    return@withContext yes
+                }
             }
+            var probed = false
             for (i in lanes.indices) {
                 ensureRegistered(i, platform)
-                val yes = runCatching {
-                    healthyLaneOrNull(i)?.hasMethod(platform, method) == true
-                }.getOrDefault(false)
-                if (yes) return@withContext true
+                val engine = healthyLaneOrNull(i) ?: continue
+                val r = runCatching { engine.hasMethod(platform, method) }
+                if (r.isSuccess) {
+                    probed = true
+                    if (r.getOrDefault(false)) {
+                        methodCache[key] = true
+                        return@withContext true
+                    }
+                }
             }
+            // 只有真正探测成功（非引擎忙/异常）才缓存 false：方法集只在 loadPlugin 时变化，
+            // 注册/重建会清掉对应缓存；引擎忙导致的假 false 不缓存，稍后重探可恢复。
+            if (probed) methodCache[key] = false
             false
         }
-            .also { if (it) methodCache[key] = true }
     }
 
     /**
@@ -591,48 +612,58 @@ class PluginRuntime private constructor(
         timeoutMs: Long = primary.timeoutMillis
     ): Any {
         val startedAt = SystemClock.elapsedRealtime()
-        return withContext(Dispatchers.IO) {
-            try {
-                val argsJson = JSONArray(args).toString()
-                ensureRegistered(0, platform)
-                val engine = healthyPrimary() ?: throw PluginCallException("js engine unavailable (primary)")
-                val result = engine.invoke(platform, method, argsJson, timeoutMs)
-                val parsed = parseJsonResult(result)
-                recordHealth(platform, startedAt, null)
-                parsed
-            } catch (t: Throwable) {
-                recordHealth(platform, startedAt, t)
-                throw t
+        laneBusy.incrementAndGet(0)
+        try {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val argsJson = JSONArray(args).toString()
+                    ensureRegistered(0, platform)
+                    val engine = healthyPrimary() ?: throw PluginCallException("js engine unavailable (primary)")
+                    val result = engine.invoke(platform, method, argsJson, timeoutMs)
+                    val parsed = parseJsonResult(result)
+                    recordHealth(platform, startedAt, null)
+                    parsed
+                } catch (t: Throwable) {
+                    recordHealth(platform, startedAt, t)
+                    throw t
+                }
             }
+        } finally {
+            releaseLane(0)
         }
     }
 
     suspend fun callAsync(platform: String, method: String, vararg args: Any): Any {
         val startedAt = SystemClock.elapsedRealtime()
-        return withContext(Dispatchers.IO) {
-            try {
-                val arr = JSONArray()
-                args.forEach { a ->
-                    when (a) {
-                        is String -> arr.put(a)
-                        is JSONObject -> arr.put(a)
-                        is JSONArray -> arr.put(a)
-                        is Number -> arr.put(a)
-                        is Boolean -> arr.put(a)
-                        is Nothing -> arr.put(JSONObject.NULL)
-                        else -> arr.put(a.toString())
+        laneBusy.incrementAndGet(0)
+        try {
+            return withContext(Dispatchers.IO) {
+                try {
+                    val arr = JSONArray()
+                    args.forEach { a ->
+                        when (a) {
+                            is String -> arr.put(a)
+                            is JSONObject -> arr.put(a)
+                            is JSONArray -> arr.put(a)
+                            is Number -> arr.put(a)
+                            is Boolean -> arr.put(a)
+                            is Nothing -> arr.put(JSONObject.NULL)
+                            else -> arr.put(a.toString())
+                        }
                     }
+                    ensureRegistered(0, platform)
+                    val engine = healthyPrimary() ?: throw PluginCallException("js engine unavailable (primary)")
+                    val result = engine.invoke(platform, method, arr.toString())
+                    val parsed = parseJsonResult(result)
+                    recordHealth(platform, startedAt, null)
+                    parsed
+                } catch (t: Throwable) {
+                    recordHealth(platform, startedAt, t)
+                    throw t
                 }
-                ensureRegistered(0, platform)
-                val engine = healthyPrimary() ?: throw PluginCallException("js engine unavailable (primary)")
-                val result = engine.invoke(platform, method, arr.toString())
-                val parsed = parseJsonResult(result)
-                recordHealth(platform, startedAt, null)
-                parsed
-            } catch (t: Throwable) {
-                recordHealth(platform, startedAt, t)
-                throw t
             }
+        } finally {
+            releaseLane(0)
         }
     }
 
@@ -647,17 +678,19 @@ class PluginRuntime private constructor(
         platform: String,
         method: String,
         args: List<String> = emptyList(),
-        timeoutMs: Long = primary.timeoutMillis
-    ): Any = callParallelJson(platform, method, JSONArray(args).toString(), timeoutMs)
+        timeoutMs: Long = primary.timeoutMillis,
+        allowExpand: Boolean = true
+    ): Any = callParallelJson(platform, method, JSONArray(args).toString(), timeoutMs, allowExpand)
 
     private suspend fun callParallelJson(
         platform: String,
         method: String,
         argsJson: String,
-        timeoutMs: Long
+        timeoutMs: Long,
+        allowExpand: Boolean = true
     ): Any {
         val startedAt = SystemClock.elapsedRealtime()
-        val lane = acquireLane(platform)
+        val lane = acquireLane(platform, allowExpand)
         try {
             return withContext(Dispatchers.IO) {
                 try {
@@ -671,6 +704,51 @@ class PluginRuntime private constructor(
                     recordHealth(platform, startedAt, t)
                     throw t
                 }
+            }
+        } finally {
+            releaseLane(lane)
+        }
+    }
+
+    /**
+     * 低优先级后台调用（歌词等非关键路径）：只在**空闲且已注册该平台**的引擎上执行，
+     * 不占用平台的粘性播放 lane，也不触发新引擎/新插件注册；所有候选都忙时立即返回 null，
+     * 由调用方稍后重试或跳过。这样歌词请求永远不会把下一首歌的 getMediaSource 堵在队列里。
+     *
+     * 不记录平台健康度：歌词是可缺失的辅助能力，不应影响搜索排序/换源评分。
+     */
+    suspend fun callBackground(
+        platform: String,
+        method: String,
+        args: List<String> = emptyList(),
+        timeoutMs: Long = 8_000L
+    ): Any? {
+        val argsJson = JSONArray(args).toString()
+        val sticky = platformLane[platform]
+        var lane = -1
+        synchronized(laneLock) {
+            // 候选顺序：主引擎（warmup 已注册全部插件）→ 其它已注册且非粘性播放 lane 的引擎；
+            // 粘性 lane 排最后（仅当它是唯一可用 lane 时才兜底）。
+            val order = ArrayList<Int>(lanes.size)
+            if (lanes.isNotEmpty() && sticky != 0) order.add(0)
+            for (i in 1 until lanes.size) if (i != sticky) order.add(i)
+            if (sticky == 0 && lanes.isNotEmpty()) order.add(0)
+            for (i in order) {
+                if (lanes.getOrNull(i)?.poisoned == true) continue
+                if (platform !in (laneRegistered.getOrNull(i) ?: emptySet())) continue
+                if (laneBusy.compareAndSet(i, 0, 1)) {
+                    lane = i
+                    break
+                }
+            }
+        }
+        if (lane < 0) return null
+        try {
+            return withContext(Dispatchers.IO) {
+                ensureRegistered(lane, platform)
+                val engine = healthyLaneOrNull(lane) ?: return@withContext null
+                val result = engine.invoke(platform, method, argsJson, timeoutMs)
+                parseJsonResult(result)
             }
         } finally {
             releaseLane(lane)

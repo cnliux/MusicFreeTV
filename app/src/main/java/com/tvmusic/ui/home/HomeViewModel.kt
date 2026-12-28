@@ -167,6 +167,13 @@ class HomeViewModel(private val app: TvMusicApp) : ViewModel() {
             _sections.value = emptyList()
             val fresh = mutableListOf<HomeSection>()
             val pf = plugin.info?.platform ?: return@launch
+            // 渐进发布：排行榜/每个推荐分类一就绪就推给 UI，首页不必等全部板块串行加载完
+            // 才从「加载中」切出来（旧实现整段加载完才一次性写 _sections，首屏白等数秒）。
+            fun publishPartial() {
+                if (gen == loadGeneration && platform == _currentPlatform.value) {
+                    _sections.value = fresh.toList()
+                }
+            }
 
             // getTopLists：走并行引擎池（与搜索同路由），不被播放/搜索独占主引擎而挤成 busy
             try {
@@ -196,6 +203,7 @@ class HomeViewModel(private val app: TvMusicApp) : ViewModel() {
             } catch (e: Exception) {
                 fresh += HomeSection.Error(plugin.name, "排行榜失败: ${e.message}")
             }
+            publishPartial()
 
             // 推荐歌单：优先走新版（getRecommendSheetTags + getRecommendSheetsByTag）适配多数插件，
             // 兜底走旧版（tags 直接带歌单）保持兼容
@@ -247,6 +255,7 @@ class HomeViewModel(private val app: TvMusicApp) : ViewModel() {
                         }
                         if (sheets.isEmpty()) continue
                         fresh += HomeSection.Recommend(plugin.name, tagJson.optString("title", "推荐"), sheets)
+                        publishPartial()
                         if (fresh.count { it is HomeSection.Recommend } >= 3) break
                     }
                 }
@@ -287,7 +296,7 @@ class HomeViewModel(private val app: TvMusicApp) : ViewModel() {
             // 回写前校验：期间用户已切换音源则丢弃本次结果（阻塞中的 JS 调用无法中断，
             // 但至少保证旧内容不覆盖新音源页面）
             if (gen == loadGeneration && platform == _currentPlatform.value) {
-                _sections.value = fresh
+                _sections.value = fresh.toList()
                 _loading.value = false
             }
         }

@@ -74,6 +74,8 @@ import com.tvmusic.ui.components.tvFocus
 import com.tvmusic.ui.components.tvFocusFallback
 import com.tvmusic.ui.components.tvInitialFocus
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import com.tvmusic.ui.components.ModalVisibility
 import com.tvmusic.ui.components.FadeVisibility
@@ -92,13 +94,22 @@ fun PlayerScreen(onBack: () -> Unit) {
     var showNameDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     var showSleepDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     var showEqDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    // 弹层关闭后把焦点还给打开它的按钮（而不是跳回主播放键）：遥控器连续操作更顺手。
+    val favFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val sleepFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val eqFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val playFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val restoreFocus = com.tvmusic.ui.components.rememberModalFocusReturn()
 
     Box(Modifier.fillMaxSize()) {
         // 背景：模糊封面 + 暗色蒙层
         if (state.current != null) {
+            // 全屏模糊只在支持 RenderEffect 的 Android 12+ 开启；低版本/低配盒子直接
+            // 用缩放封面 + 深色蒙层，避免无效模糊或掉帧。
+            val blurModifier = if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.blur(32.dp) else Modifier
             Artwork(
                 state.current!!.artwork,
-                Modifier.fillMaxSize().blur(40.dp).scale(1.2f)
+                Modifier.fillMaxSize().then(blurModifier).scale(1.2f)
             )
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = 0.8f)))
         } else {
@@ -121,12 +132,25 @@ fun PlayerScreen(onBack: () -> Unit) {
         }
 
         if (state.current == null) {
-            Text(
-                "暂无播放",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontSize = 18.sp,
-                modifier = Modifier.align(Alignment.Center)
-            )
+            val emptyBackFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    "暂无播放",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 18.sp
+                )
+                Spacer(Modifier.height(16.dp))
+                GlassButton(
+                    onClick = onBack,
+                    modifier = Modifier.tvInitialFocus(emptyBackFocus).tvFocusFallback(emptyBackFocus),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp)
+                ) { _ ->
+                    Text("返回", color = MaterialTheme.colorScheme.primary, fontSize = 18.sp)
+                }
+            }
             return@Box
         }
 
@@ -172,7 +196,6 @@ fun PlayerScreen(onBack: () -> Unit) {
                         Box(
                             modifier = Modifier
                                 .size(300.dp)
-                                .tvFocus(1.03f, circle = isCircle, shapeOverride = coverShapeShape)
                         ) {
                             Box(
                                 modifier = Modifier
@@ -184,7 +207,9 @@ fun PlayerScreen(onBack: () -> Unit) {
                                     .graphicsLayer {
                                         rotationZ = if (spinEnabled && state.isPlaying) rotation.floatValue else 0f
                                     }
-                                    .clickable(onClick = onBack)
+                                    // 封面不再作为焦点节点：遥控器 UP 从控制条落到进度条（可快进/快退），
+                                    // 不会误聚焦封面后按 OK 直接退出播放页；触摸点击仍可返回。
+                                    .pointerInput(Unit) { detectTapGestures { onBack() } }
                             ) {
                                 Artwork(state.current!!.artwork, Modifier.fillMaxSize())
                                 if (state.buffering) {
@@ -231,13 +256,14 @@ fun PlayerScreen(onBack: () -> Unit) {
                 }
 
                 // 下：控制条贴最底（进度 + 时间 + 全部控制按钮）；进度每秒刷新只在卡片内部重组
-                ProgressSection(onSeek = { PlayerManager.seek(it) })
+                ProgressSection(onSeek = { PlayerManager.seek(it) }, downFocus = playFocus)
                 // 按键分三组：状态（收藏/循环）· 主控（快退/上下首/播放/快进）· 功能（倍速/定时/音效/返回），
                 // 组内紧凑、组间留大间距，d-pad 焦点沿行序自然移动。
                 // 提示区（歌词兜底/音源切换）叠加在 Box 左侧，不占按钮组空间、不影响其居中位置。
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier.fillMaxWidth().padding(top = 0.dp, bottom = 4.dp, start = 56.dp, end = 56.dp)
                 ) {
+                    val compactControls = maxWidth < 900.dp
                     Column(
                         modifier = Modifier.align(Alignment.CenterStart).width(130.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -255,7 +281,7 @@ fun PlayerScreen(onBack: () -> Unit) {
                         val parts = src.split(" · ", limit = 2)
                         Column(
                             horizontalAlignment = androidx.compose.ui.Alignment.End,
-                            modifier = Modifier.widthIn(max = 200.dp)
+                            modifier = Modifier.widthIn(max = if (compactControls) 120.dp else 200.dp)
                         ) {
                             Row(verticalAlignment = androidx.compose.ui.Alignment.Top) {
                                 Text(
@@ -295,6 +321,7 @@ fun PlayerScreen(onBack: () -> Unit) {
                         if (state.isFavorite) "♥" else "♡",
                         size = 40.dp, iconSize = 20.sp, filled = false,
                         desc = "收藏",
+                        modifier = Modifier.focusRequester(favFocus),
                         onClick = { showFavDialog = true }
                     )
                     RoundCtrlButton(
@@ -314,7 +341,8 @@ fun PlayerScreen(onBack: () -> Unit) {
                         if (state.isPlaying) "⏸" else "▶",
                         size = 60.dp, iconSize = 28.sp, filled = true,
                         desc = if (state.isPlaying) "暂停" else "播放",
-                        initialFocus = true // H10：进入播放页焦点落在主按钮，遥控器立即可操作
+                        initialFocus = true, // H10：进入播放页焦点落在主按钮，遥控器立即可操作
+                        focusRequester = playFocus
                     ) { PlayerManager.playPause() }
                     RoundCtrlButton("⏭", size = 48.dp, iconSize = 24.sp, filled = false, desc = "下一首") { PlayerManager.next() }
                     RoundCtrlButton("⏩", size = 40.dp, iconSize = 18.sp, filled = false, desc = "快进30秒") {
@@ -330,21 +358,16 @@ fun PlayerScreen(onBack: () -> Unit) {
                         filled = state.speed != 1f,
                         desc = "倍速"
                     ) { PlayerManager.cycleSpeed() }
-                    // 定时关闭：启用时显示剩余分钟
-                    RoundCtrlButton(
-                        if (state.sleepRemainingMs > 0) "${state.sleepRemainingMs / 60_000}m" else "🌙",
-                        size = 40.dp,
-                        iconSize = 15.sp,
-                        filled = state.sleepRemainingMs > 0,
-                        desc = "定时关闭"
-                    ) { showSleepDialog = true }
+                    // 定时关闭：启用时显示剩余分钟（独立订阅 sleepRemainingMs，不带动整屏重组）
+                    SleepTimerButton(modifier = Modifier.focusRequester(sleepFocus)) { showSleepDialog = true }
                     // 音效：均衡器 / 低音增强
                     RoundCtrlButton(
                         "音效",
                         size = 40.dp,
                         iconSize = 13.sp,
                         filled = state.eqEnabled,
-                        desc = "音效设置"
+                        desc = "音效设置",
+                        modifier = Modifier.focusRequester(eqFocus)
                     ) { showEqDialog = true }
                     RoundCtrlButton("↩", size = 40.dp, iconSize = 20.sp, filled = false, desc = "返回", onClick = onBack)
                     }
@@ -358,38 +381,42 @@ fun PlayerScreen(onBack: () -> Unit) {
             FavAlbumDialog(
                 lists = lists,
                 inLists = entry?.let { playback.favoriteListsOf(it.raw) } ?: emptySet(),
-                onDismiss = { showFavDialog = false },
+                onDismiss = { showFavDialog = false; restoreFocus(favFocus) },
                 onToggle = { id -> entry?.let { playback.toggleFavorite(it.raw, id) } },
-                onNewAlbum = { showNameDialog = true }
+                onNewAlbum = {
+                    showFavDialog = false
+                    showNameDialog = true
+                }
             )
         }
         ModalVisibility(showSleepDialog) {
             SleepTimerDialog(
-                currentMinutes = if (state.sleepRemainingMs > 0) {
-                    ((state.sleepRemainingMs + 59_999) / 60_000).toInt()
-                } else 0,
-                onDismiss = { showSleepDialog = false },
+                onDismiss = { showSleepDialog = false; restoreFocus(sleepFocus) },
                 onSelect = { minutes ->
                     PlayerManager.setSleepTimer(minutes)
                     showSleepDialog = false
+                    restoreFocus(sleepFocus)
                 }
             )
         }
         ModalVisibility(showEqDialog) {
-            EqDialog(state = state, onDismiss = { showEqDialog = false })
+            EqDialog(state = state, onDismiss = { showEqDialog = false; restoreFocus(eqFocus) })
         }
         ModalVisibility(showNameDialog) {
             com.tvmusic.ui.mylist.AlbumNameDialog(
                 title = "新建收藏专辑",
                 initial = "",
-                onDismiss = { showNameDialog = false },
+                onDismiss = {
+                    showNameDialog = false
+                    showFavDialog = true
+                },
                 onConfirm = { name ->
                     val id = playback.addList(name)
                     showNameDialog = false
                     if (id != null) {
                         state.current?.let { playback.toggleFavorite(it.raw, id) }
-                        showFavDialog = true
                     }
+                    showFavDialog = true
                 }
             )
         }
@@ -415,137 +442,6 @@ private fun NoticePill(text: String?) {
     }
 }
 
-/** 播放页内嵌逐行歌词：跟随当前行滚动，当前行高亮。 */
-@Composable
-private fun PlayerLyricLines(modifier: Modifier = Modifier) {
-    // 秒级订阅限制在本子树：ticker 刷新歌词行/当前行时不波及播放页外壳
-    val st by PlayerManager.uiState.collectAsState()
-    val lines = st.lrcLines
-    val currentIndex = st.lrcIndex
-    val cfg by com.tvmusic.ui.theme.LyricSettings.config.collectAsState()
-    val lrcColor = com.tvmusic.ui.theme.LyricSettings.parseColor()
-    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    LaunchedEffect(currentIndex) {
-        // 列表前有一个 60.dp Spacer 占位（index 0），歌词行实际从 index 1 开始
-        if (currentIndex in lines.indices) {
-            listState.animateScrollToItem(currentIndex + 1)
-        }
-    }
-    if (lines.isEmpty()) {
-        Text("暂无歌词", color = lrcColor.copy(alpha = 0.45f), fontSize = 15.sp)
-        return
-    }
-    androidx.compose.foundation.lazy.LazyColumn(
-        state = listState,
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        item { Spacer(Modifier.height(60.dp)) }
-        itemsIndexed(lines, key = { i, line -> "${line.timeMs}_$i" }) { i, line ->
-            val isCurrent = i == currentIndex
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // M12：行间距从 6dp 增至 10dp（TV 远距离阅读更舒适），当前行放大+全不透明，
-                    // 非当前行降低透明度至 0.5（原 0.6 偏亮，对比度不够）
-                    .padding(vertical = 10.dp)
-                    .graphicsLayer {
-                        if (isCurrent) {
-                            alpha = 1f
-                            scaleX = 1.05f
-                            scaleY = 1.05f
-                        } else {
-                            alpha = 0.5f
-                        }
-                    }
-            ) {
-                // 主文案 + 译文统一走 LyricLineBlock 渲染
-                LyricLineBlock(line, isCurrent, lrcColor, cfg.fontSizeSp.toFloat())
-            }
-        }
-        item { Spacer(Modifier.height(60.dp)) }
-    }
-}
-
-/** 选择收藏专辑的弹层：列出全部专辑，点击切换收藏状态。 */
-@Composable
-private fun FavAlbumDialog(
-    lists: List<com.tvmusic.data.FavList>,
-    inLists: Set<String>,
-    onDismiss: () -> Unit,
-    onToggle: (String) -> Unit,
-    onNewAlbum: () -> Unit
-) {
-    // 初始焦点给第一个收藏夹行（主要交互）；列表为空时 ModalCard 自动退回容器兜底
-    val firstListFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
-    ModalCard(title = "收藏到…", onDismiss = onDismiss, initialFocus = firstListFocus, bottomBar = {
-        DialogTextButton("＋ 新建专辑", onNewAlbum, MaterialTheme.colorScheme.primary)
-        DialogTextButton("关闭", onDismiss)
-    }) {
-        LazyColumn(modifier = Modifier.height(260.dp)) {
-            itemsIndexed(lists, key = { _, it -> it.id }) { idx, fl ->
-                val inIt = fl.id in inLists
-                FavListPickRow(
-                    name = fl.name,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .let { if (idx == 0) it.focusRequester(firstListFocus) else it },
-                    leading = if (inIt) "✓ " else "　",
-                    leadingActive = inIt,
-                    leadingFontSize = 16.sp,
-                    trailing = "（${fl.items.size}）",
-                    onClick = { onToggle(fl.id) }
-                )
-            }
-        }
-    }
-}
-
-/** 定时关闭选择弹层：关闭 / 15 / 30 / 45 / 60 / 90 分钟。 */
-@Composable
-private fun SleepTimerDialog(
-    currentMinutes: Int,
-    onDismiss: () -> Unit,
-    onSelect: (Int) -> Unit
-) {
-    val options = listOf(0 to "不开启", 15 to "15 分钟", 30 to "30 分钟", 45 to "45 分钟", 60 to "60 分钟", 90 to "90 分钟")
-    // 初始焦点给第一个选项行；不传时 ModalCard 回退到不可点击容器，OK 无反应
-    val firstOptionFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
-    ModalCard(
-        title = "定时关闭",
-        width = 360.dp,
-        onDismiss = onDismiss,
-        initialFocus = firstOptionFocus,
-        bottomBar = {
-            Spacer(Modifier.weight(1f))
-            DialogTextButton("关闭", onDismiss)
-        }
-    ) {
-        options.forEachIndexed { idx, (minutes, label) ->
-            val active = minutes == currentMinutes || (minutes == 0 && currentMinutes == 0)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .let { if (idx == 0) it.focusRequester(firstOptionFocus) else it }
-                    .tvFocus(shapeOverride = RoundedCornerShape(8.dp))
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onSelect(minutes) }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    label,
-                    fontSize = 15.sp,
-                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                )
-                if (active) Text("✓", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp)
-            }
-        }
-    }
-}
-
 /** 倍速按钮文案：1x 显示"倍速"，其余显示如"1.25x"。 */
 private fun speedLabel(speed: Float): String {
     if (kotlin.math.abs(speed - 1f) < 0.01f) return "倍速"
@@ -553,84 +449,22 @@ private fun speedLabel(speed: Float): String {
     return "${s}x"
 }
 
-/**
- * 音效弹层：均衡器开关 + 预设选择 + 低音增强强度（10 档步进）。
- * 全部 d-pad 可达：预设为可点行，低音用 − / ＋ 按钮而非滑杆（遥控器友好）。
- */
+/** 定时关闭按钮：只订阅 sleepRemainingMs（distinctUntilChanged），倒计时变化才重组本按钮。 */
 @Composable
-private fun EqDialog(state: PlayerUiState, onDismiss: () -> Unit) {
-    val presets by PlayerManager.eqPresets.collectAsState()
-    // 初始焦点给均衡器开关；不传时 ModalCard 回退到不可点击容器，OK 无反应
-    val eqSwitchFocus = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
-    ModalCard(
-        title = "音效（均衡器 / 低音增强）",
-        onDismiss = onDismiss,
-        initialFocus = eqSwitchFocus,
-        bottomBar = {
-            Spacer(Modifier.weight(1f))
-            DialogTextButton("关闭", onDismiss)
-        }
-    ) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            androidx.compose.material3.Switch(
-                checked = state.eqEnabled,
-                onCheckedChange = { PlayerManager.setEqEnabled(it) },
-                modifier = Modifier.focusRequester(eqSwitchFocus).tvFocus()
-            )
-        }
-        if (state.eqEnabled) {
-            Text("均衡器预设", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            presets.forEachIndexed { idx, name ->
-                val active = idx == state.eqPreset
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .tvFocus(shapeOverride = RoundedCornerShape(8.dp))
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { PlayerManager.setEqPreset(idx) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        name,
-                        fontSize = 14.sp,
-                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                    )
-                    if (active) Text("✓", color = MaterialTheme.colorScheme.primary, fontSize = 14.sp)
-                }
-            }
-            // 低音增强：0~100%，10% 步进
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("低音增强", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    EqStepButton("－", desc = "减少低音") { PlayerManager.setBassStrength(state.bassStrength - 100) }
-                    Text(
-                        "${state.bassStrength / 10}%",
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.width(52.dp),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                    EqStepButton("＋", desc = "增加低音") { PlayerManager.setBassStrength(state.bassStrength + 100) }
-                }
-            }
-        }
-    }
-}
-
-/** 音效弹层的步进小按钮（低音 −/＋）：玻璃胶囊。 */
-@Composable
-private fun EqStepButton(label: String, desc: String, onClick: () -> Unit) {
-    GlassButton(
-        onClick = onClick,
-        modifier = Modifier.semantics { contentDescription = desc },
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp)
-    ) { _ -> Text(label, color = MaterialTheme.colorScheme.onSurface, fontSize = 18.sp) }
+private fun SleepTimerButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val remaining by androidx.compose.runtime.remember {
+        PlayerManager.uiState
+            .map { it.sleepRemainingMs }
+            .distinctUntilChanged()
+    }.collectAsState(initial = PlayerManager.uiState.value.sleepRemainingMs)
+    RoundCtrlButton(
+        if (remaining > 0) "${remaining / 60_000}m" else "🌙",
+        size = 40.dp,
+        iconSize = 15.sp,
+        filled = remaining > 0,
+        desc = "定时关闭",
+        modifier = modifier
+    ) { onClick() }
 }
 
 /** 控制按钮：玻璃胶囊（无底色符号+玻璃底座），filled=主色符号（播放/暂停）；焦点样式走统一 tvFocus。
@@ -643,13 +477,16 @@ private fun RoundCtrlButton(
     filled: Boolean,
     desc: String = symbol,
     initialFocus: Boolean = false,
+    focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     // 初始焦点抢占与焦点兜底注册共用同一个 FocusRequester（同节点双挂只有最后一个生效）
-    val fr = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val fallbackFr = androidx.compose.runtime.remember { androidx.compose.ui.focus.FocusRequester() }
+    val fr = focusRequester ?: fallbackFr
     GlassButton(
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .let { if (initialFocus) it.tvInitialFocus(fr).tvFocusFallback(fr) else it }
             .semantics { contentDescription = desc },
@@ -660,149 +497,6 @@ private fun RoundCtrlButton(
             // 主按钮（播放/暂停）用主色符号强调，其余常规色
             color = if (filled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             fontSize = iconSize
-        )
-    }
-}
-
-/** 进度区（进度条 + 时间）：秒级订阅限定在本子树，外壳不被每秒 ticker 重组。 */
-@Composable
-private fun ProgressSection(onSeek: (Long) -> Unit) {
-    val st by PlayerManager.uiState.collectAsState()
-    SeekBar(
-        positionMs = st.positionMs,
-        durationMs = st.durationMs,
-        bufferedPositionMs = st.bufferedPositionMs,
-        modifier = Modifier.fillMaxWidth(),
-        onSeek = onSeek
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 0.dp, bottom = 0.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(fmtDuration(st.positionMs), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(fmtDuration(st.durationMs), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-/**
- * 可拖动进度条：触摸/鼠标按住拖动或点按快进快退；
- * 遥控器聚焦后 左右=±10s、上下=±60s（上下放行给焦点系统避免焦点陷阱）。
- * 缓冲段以半透明主题色绘制在已播放段之下。
- */
-@Composable
-private fun SeekBar(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedPositionMs: Long,
-    modifier: Modifier = Modifier,
-    onSeek: (Long) -> Unit
-) {
-    var dragFraction by remember { mutableStateOf<Float?>(null) }
-    var focused by remember { mutableStateOf(false) }
-    // 遥控快进退的本地基准：positionMs prop 最旧 1 秒一拍，1 秒内连按多键会都基于
-    // 同一个旧值而互相覆盖。手动 seek 后以本地值累加，播放器状态追上后（prop 更新）清除
-    var manualPos by remember { mutableStateOf<Long?>(null) }
-    // 追上即清（P0-3）：旧写法 `if (manualPos != null) return` 把逻辑写反，本地值写入后
-    // 永不归空 → 进度条与手柄永久冻结在旧基准（下方时间数字仍在跳，看着像播放卡住）。
-    // 判据：播放器上报的位置与本地基准差 <1.5s 即视为已追上，本地值立即交还给 positionMs。
-    androidx.compose.runtime.LaunchedEffect(positionMs, durationMs) {
-        val local = manualPos
-        if (local != null && kotlin.math.abs(positionMs - local) < 1_500L) manualPos = null
-    }
-    val effectivePos = manualPos ?: positionMs
-    val fraction = dragFraction
-        ?: if (durationMs > 0) (effectivePos.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    val bufferedFraction =
-        if (durationMs > 0) (bufferedPositionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    val primary = MaterialTheme.colorScheme.primary
-    BoxWithConstraints(
-        modifier = modifier
-            .height(26.dp)
-            .clip(RoundedCornerShape(13.dp))
-            // 轨道底色：半透明白装饰色，与主题无关故不走 ThemeTokens（数值勿改，保持视觉一致）
-            .background(Color(0x18FFFFFF))
-            .drawBehind { if (focused) drawRect(primary.copy(alpha = 0.25f)) }
-            // 左右各让出一个半拇指位：手柄在两端不会溢出被外层 clip 裁掉，
-            // 且 tap/拖拽映射到同一内宽，点按位置与手柄中心一致
-            .padding(horizontal = 7.dp)
-            .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .onKeyEvent { event ->
-                if (durationMs <= 0) return@onKeyEvent false
-                // 只消费左右键做 ±10s 微调；上下键放行给焦点系统，
-                // 否则焦点会卡在进度条上无法移动到下方控制按钮（焦点陷阱）。
-                val delta = when (event.key) {
-                    Key.DirectionRight -> 10_000L
-                    Key.DirectionLeft -> -10_000L
-                    else -> return@onKeyEvent false
-                }
-                if (event.nativeKeyEvent.action == android.view.KeyEvent.ACTION_UP) {
-                    val target = (effectivePos + delta).coerceIn(0L, durationMs)
-                    manualPos = target
-                    onSeek(target)
-                }
-                true
-            }
-            // 单输入节点内并行跑 tap 与横向拖拽两个手势，避免重复输入通道
-            .pointerInput(durationMs) {
-                coroutineScope {
-                    launch {
-                        detectTapGestures { off ->
-                            if (durationMs > 0) {
-                                val target = ((off.x / size.width).coerceIn(0f, 1f) * durationMs).toLong()
-                                manualPos = target
-                                onSeek(target)
-                            }
-                        }
-                    }
-                    launch {
-                        detectHorizontalDragGestures(
-                            onDragStart = { off -> dragFraction = (off.x / size.width).coerceIn(0f, 1f) },
-                            onDragEnd = {
-                                val f = dragFraction
-                                dragFraction = null
-                                if (f != null && durationMs > 0) {
-                                    val target = (f * durationMs).toLong()
-                                    manualPos = target
-                                    onSeek(target)
-                                }
-                            },
-                            onDragCancel = { dragFraction = null }
-                        ) { change, _ ->
-                            change.consume()
-                            dragFraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                        }
-                    }
-                }
-            }
-    ) {
-        val barWidth = maxWidth - 16.dp // 手柄在两端的半圆不会溢出到侧 padding 之外
-        // 缓冲段：半透明主题色
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxWidth(bufferedFraction)
-                .height(6.dp)
-                .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
-                .background(primary.copy(alpha = 0.35f))
-        )
-        // 已播放段：主题色实心
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxWidth(fraction)
-                .height(6.dp)
-                .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
-                .background(primary)
-        )
-        // 手柄：中心对准进度点，两端因外框 padding 不会出界
-        Box(
-            Modifier
-                .size(16.dp)
-                .align(Alignment.CenterStart)
-                .offset(x = barWidth * fraction - 8.dp)
-                .clip(CircleShape)
-                .background(Color.White)
         )
     }
 }

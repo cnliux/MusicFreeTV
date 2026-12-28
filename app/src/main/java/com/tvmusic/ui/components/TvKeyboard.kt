@@ -60,21 +60,26 @@ fun TvKeyboard(
     onBackspace: () -> Unit,
     onClear: () -> Unit,
     onSubmit: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
+    val gap = if (compact) 4.dp else 6.dp
+    val keyHeight = if (compact) 38.dp else 48.dp
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(gap)
     ) {
         KEY_ROWS.forEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(gap)
             ) {
                 row.forEach { key ->
                     KeyCap(
                         label = key,
                         accent = key == KEY_GO || key == KEY_CLEAR,
+                        height = keyHeight,
+                        compact = compact,
                         description = when (key) {
                             KEY_BACK -> "退格"
                             KEY_SPACE -> "空格"
@@ -103,13 +108,15 @@ fun TvKeyboard(
 private fun RowScope.KeyCap(
     label: String,
     accent: Boolean = false,
+    height: androidx.compose.ui.unit.Dp = 48.dp,
+    compact: Boolean = false,
     description: String,
     onClick: () -> Unit
 ) {
     Box(
         modifier = Modifier
             .weight(1f)
-            .height(48.dp)
+            .height(height)
             .background(
                 if (accent) MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
                 else MaterialTheme.colorScheme.surfaceVariant,
@@ -123,7 +130,11 @@ private fun RowScope.KeyCap(
     ) {
         Text(
             label,
-            fontSize = if (label.length > 2) 17.sp else 20.sp,
+            fontSize = if (compact) {
+                if (label.length > 2) 15.sp else 18.sp
+            } else {
+                if (label.length > 2) 17.sp else 20.sp
+            },
             fontWeight = FontWeight.Medium,
             color = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             maxLines = 1

@@ -220,23 +220,57 @@ class PlaybackStore(context: Context) {
         return added
     }
 
-    /** 全部收藏条目的主键集合（行级收藏状态判断用）。 */
-    fun favoriteKeys(): Set<String> {
+    /** 收藏主键集合缓存：_lists 引用不变时复用，避免每次切歌/收藏变更都全量重算。 */
+    @Volatile
+    private var cachedFavKeys: Set<String>? = null
+    @Volatile
+    private var cachedFavKeysRef: List<FavList>? = null
+
+    private fun favKeysOf(lists: List<FavList>): Set<String> {
+        val cached = cachedFavKeys
+        if (cached != null && cachedFavKeysRef === lists) return cached
         val seen = HashSet<String>()
-        _lists.value.forEach { l -> l.items.forEach { seen.add(primaryKey(it)) } }
+        lists.forEach { l -> l.items.forEach { seen.add(primaryKey(it)) } }
+        cachedFavKeys = seen
+        cachedFavKeysRef = lists
         return seen
     }
 
+    /** 全部收藏条目的主键集合（行级收藏状态判断用）。 */
+    fun favoriteKeys(): Set<String> = favKeysOf(_lists.value)
+
     // ---------------- 进程被杀恢复（resume.json） ----------------
 
+    /** 恢复快照队列序列化缓存（仅 writeExecutor 线程访问）：队列不变时复用整段 JSON。 */
+    private var resumeQueueRef: List<JSONObject>? = null
+    private var resumeQueueJson: String? = null
+
     /**
-     * 保存播放恢复快照：{queue:[原始条目raw数组], index:int, positionMs:long}。
+     * 保存播放恢复快照：{queue:[原始条目raw数组], index:int, positionMs:long, sourceLabel?}。
      * 走统一后台线程落盘（writeAsync 同款保序语义）。
+     * 队列列表引用不变时复用上次序列化结果，切歌只重写 index/position 小字段，
+     * 避免大歌单每次切歌都在后台重新序列化整份队列（低配 TV 上会造成卡顿）。
      */
-    fun saveResume(json: JSONObject) {
+    fun saveResume(queue: List<JSONObject>, index: Int, positionMs: Long, sourceLabel: String?) {
         writeExecutor.execute {
             try {
-                resumeFile.writeText(json.toString(), Charsets.UTF_8)
+                val qJson = if (queue === resumeQueueRef && resumeQueueJson != null) {
+                    resumeQueueJson!!
+                } else {
+                    JSONArray().apply { queue.forEach { put(it) } }.toString().also {
+                        resumeQueueRef = queue
+                        resumeQueueJson = it
+                    }
+                }
+                val sb = StringBuilder(qJson.length + 128)
+                sb.append("{\"queue\":").append(qJson)
+                    .append(",\"index\":").append(index)
+                    .append(",\"positionMs\":").append(positionMs)
+                if (!sourceLabel.isNullOrBlank()) {
+                    sb.append(",\"sourceLabel\":").append(JSONObject.quote(sourceLabel))
+                }
+                sb.append('}')
+                resumeFile.writeText(sb.toString(), Charsets.UTF_8)
             } catch (e: Exception) {
                 Log.w("PlaybackStore", "save resume: ${e.message}")
             }
@@ -268,10 +302,7 @@ class PlaybackStore(context: Context) {
     // ---------------- 收藏专辑 ----------------
 
     /** 该曲目是否收藏在任意专辑中。 */
-    fun isFavorite(item: JSONObject): Boolean {
-        val key = primaryKey(item)
-        return _lists.value.any { l -> l.items.any { primaryKey(it) == key } }
-    }
+    fun isFavorite(item: JSONObject): Boolean = primaryKey(item) in favKeysOf(_lists.value)
 
     /** 该曲目所在专辑的 id 集合。 */
     fun favoriteListsOf(item: JSONObject): Set<String> {

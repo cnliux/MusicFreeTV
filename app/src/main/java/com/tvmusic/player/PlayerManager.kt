@@ -60,6 +60,17 @@ data class QueueEntry(
             raw.put("platform", plugin)
         }
     }
+
+    /** 条目稳定 key（plugin + 主键 id）：懒计算并缓存，避免切歌/预加载/歌词路径反复拼字符串。 */
+    val key: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildString {
+            append(plugin).append(':')
+            val id = raw.optString("id", "").ifEmpty {
+                raw.optString("songmid", "").ifEmpty { raw.optString("lid", "") }
+            }
+            append(id)
+        }
+    }
 }
 
 /** 封面 URL 解析辅助：遍历常见字段名（不同插件 schema 不一致）。 */
@@ -298,6 +309,15 @@ object PlayerManager {
     /** 预解析结果缓存有效期：10 分钟（音源签名 URL 通常存活更久）。 */
     private const val PRELOAD_TTL_MS = 10 * 60_000L
 
+    /**
+     * 下一首预解析的触发点（起播后 ms）。
+     *
+     * 旧逻辑是「播到后半段」或「时长未知时 15s」才预取——按「下一首」切歌时缓存必然
+     * 没命中，等于没做。预取只是一次 getMediaSource 往返（不占主引擎、静默失败），
+     * 提前到 3s 没有额外代价，却让绝大多数手动切歌命中缓存、直接出声。
+     */
+    private const val PRELOAD_TRIGGER_MS = 3_000L
+
     /** 版权短播连环换源的最大重试次数（每曲）：逐个插件试完即放弃，防死循环。 */
     private const val SHORT_PLAY_MAX_RETRY = 4
 
@@ -374,13 +394,13 @@ object PlayerManager {
      * 主源可播（绝大多数情况）根本不跑投机，lane 完全不占用；
      * 主源失败则投机已并行跑起来，与剩余的主源等待时间重叠。
      */
-    private const val SPEC_FALLBACK_DELAY_MS = 1_200L
+    private const val SPEC_FALLBACK_DELAY_MS = 2_500L
 
     /**
      * 静默投机换源（起播预热 / 下一首预取）最多候选数。
      * 只有 3 条 QuickJS lane，投机只是"顺手捡个更快的源"，不该抢主源的引擎时间。
      */
-    private const val SILENT_SPEC_MAX_CANDIDATES = 4
+    private const val SILENT_SPEC_MAX_CANDIDATES = 3
 
     /**
      * 真换源（主源确认不可播时）最多候选数。
@@ -418,33 +438,58 @@ object PlayerManager {
     @Volatile
     private var preloadTriggeredFor: String? = null
 
-    /** 条目稳定 key：与歌词去重同一规则（plugin + 主键 id）。 */
-    private fun entryKeyOf(e: QueueEntry): String = buildString {
-        append(e.plugin).append(':')
-        val id = e.raw.optString("id", "").ifEmpty {
-            e.raw.optString("songmid", "").ifEmpty { e.raw.optString("lid", "") }
-        }
-        append(id)
-    }
+    /** 条目稳定 key：与歌词去重同一规则（plugin + 主键 id），QueueEntry 内懒计算缓存。 */
+    private fun entryKeyOf(e: QueueEntry): String = e.key
+
+    /**
+     * 正在进行的下一首预解析（entryKey -> 结果 Deferred）。
+     * 切歌时若目标曲的预解析还在路上，play() 直接等它而不是再发一次 getMediaSource——
+     * 同一平台共享粘性 lane，重复调用只会排在自己后面，等于白等两遍。
+     */
+    private data class PreloadFlight(
+        val quality: String,
+        val startedAt: Long,
+        val deferred: Deferred<PreloadedMedia?>
+    )
+
+    private val preloadInFlight = HashMap<String, PreloadFlight>()
 
     /** 当前曲 key 缓存：同一条目在 ticker 里反复检查时不再重复拼字符串。 */
     private var preloadKeyOfCurrent: String? = null
     private var preloadKeyItem: QueueEntry? = null
 
+    /** 下一首目标索引（不改变随机队列状态）；单曲循环/队列不足返回 null。 */
+    private fun peekNextIndex(st: PlayerUiState): Int? {
+        if (st.queue.size <= 1) return null
+        return when (st.playMode) {
+            PlayMode.ORDER -> if (st.queueIndex + 1 in st.queue.indices) st.queueIndex + 1 else 0
+            PlayMode.SHUFFLE -> {
+                // 洗牌队列尚未初始化或下一拍要重洗（目标不确定）时不预取
+                if (shuffleOrder.size != st.queue.size || shufflePos < 0) null
+                else if (shufflePos + 1 >= shuffleOrder.size) null
+                else shuffleOrder[shufflePos + 1]
+            }
+            PlayMode.LOOP_ONE -> null
+        }
+    }
+
     /**
-     * 播放到后半段时，提前在后台解析下一首音源并缓存：
+     * 起播后不久就在后台解析下一首音源并缓存：
      * 切歌时 play() 命中缓存可跳过 QuickJS 解析，出声更快。
-     * 随机模式目标不固定、单曲队列/单曲循环无需解析，均跳过。
+     * 单曲队列/单曲循环无需解析，均跳过；随机模式预取洗牌队列的下一首。
      */
     private fun maybePreloadNext() {
         val st = _uiState.value
         val dur = st.durationMs
-        // 时长已知时：后半段触发预加载；时长未知时（版权歌曲常为 0）：播放 15s 后触发。
-        // 后者确保即使插件不返回 duration，下一首也能在适当时候被预解析。
-        val shouldPreload = if (dur > 0L) st.positionMs >= dur / 2 else st.positionMs >= 15_000L
-        if (!shouldPreload) return
-        if (st.playMode != PlayMode.ORDER || st.queue.size <= 1) return
+        // 起播 3s 后触发；极短曲目取时长一半，避免还没播到就预取下一首。
+        // 时长未知（版权歌曲常为 0）也按 3s 走，不再等 15s——否则手动切歌永远错过缓存。
+        val triggerAt = if (dur > 0L) minOf(dur / 2, PRELOAD_TRIGGER_MS) else PRELOAD_TRIGGER_MS
+        if (st.positionMs < triggerAt) return
         val cur = st.current ?: return
+        // 新曲还在解析/尚未提交给 ExoPlayer 时，player 里还是上一首（position 是旧曲进度）：
+        // 此时不能按旧进度给「下一首的下一首」预取，否则会和当前曲解析抢同一条 lane。
+        val p = player ?: return
+        if (p.currentMediaItem?.mediaId != cur.key) return
         // 引用判同避免每 tick 重建 key；切歌后 current 是新的对象才重算
         if (preloadKeyItem !== cur) {
             preloadKeyItem = cur
@@ -452,24 +497,31 @@ object PlayerManager {
         }
         val curKey = preloadKeyOfCurrent ?: return
         if (preloadTriggeredFor == curKey) return
+        val nextIdx = peekNextIndex(st) ?: return
         preloadTriggeredFor = curKey
-        val nextIdx = if (st.queueIndex + 1 in st.queue.indices) st.queueIndex + 1 else 0
         val next = st.queue.getOrNull(nextIdx) ?: return
         val nk = entryKeyOf(next)
         if (nk == curKey) return
+        val q = quality
         synchronized(preloadCache) {
             if (preloadCache.containsKey(nk)) return
         }
+        synchronized(preloadInFlight) {
+            if (preloadInFlight[nk]?.quality == q) return
+        }
         val rt = runtime ?: return
-        val my = playSession.get() // 预解析归属当前播放会话：切歌后结果作废
+        val my = playSession.get()
+        val result = CompletableDeferred<PreloadedMedia?>()
+        val flight = PreloadFlight(q, android.os.SystemClock.elapsedRealtime(), result)
+        synchronized(preloadInFlight) { preloadInFlight[nk] = flight }
         scope.launch(Dispatchers.Default) {
+            var preloaded: PreloadedMedia? = null
             try {
-                // 与正式播放同走粘性 home 引擎；此时处于歌曲后半段，
-                // 引擎队列通常空闲，预解析不与用户操作抢资源。
+                // 与正式播放同走粘性 home 引擎；此时当前曲已起播，lane 通常空闲。
                 var url = ""
                 var headers = emptyMap<String, String>()
                 var via: String? = null
-                val media = resolveMediaSource(rt, next.plugin, next.raw)
+                val media = resolveMediaSource(rt, next.plugin, next.raw, allowExpand = false)
                 val u = media?.optString("url").orEmpty()
                 // FLV 直链 ExoPlayer 无解封装器，视为不可播放（N2：不再误缓存）
                 val flv = u.isNotBlank() &&
@@ -487,16 +539,22 @@ object PlayerManager {
                         via = fb.plugin
                     }
                 }
-                if (url.isBlank()) return@launch // 换源也没找到：留待正式播放时再处理
-                if (my != playSession.get()) return@launch // 切歌后作废
-                synchronized(preloadCache) {
-                    preloadCache[nk] = PreloadedMedia(
-                        url, headers, quality,
+                if (url.isNotBlank()) {
+                    // 预解析结果按条目 key 缓存，不随播放会话作废：用户切到这首时正好命中，
+                    // 切到别的歌也不影响该条目 10 分钟内的复用（旧实现切歌即丢弃，白做一遍）。
+                    preloaded = PreloadedMedia(
+                        url, headers, q,
                         android.os.SystemClock.elapsedRealtime(), via
                     )
+                    synchronized(preloadCache) { preloadCache[nk] = preloaded!! }
                 }
             } catch (_: Exception) {
                 // 预加载失败静默：正式播放时还会重新解析
+            } finally {
+                synchronized(preloadInFlight) {
+                    if (preloadInFlight[nk] === flight) preloadInFlight.remove(nk)
+                }
+                result.complete(preloaded)
             }
         }
     }
@@ -597,13 +655,14 @@ object PlayerManager {
             .setDataSourceFactory(dsFactory)
         mediaSourceFactory = msf
         // M3：显式缓冲策略。TV 弱网场景默认参数起播偏慢（5s 起播缓冲），
-        // 调为 2.5s 起播 / 15s 起播上限 / 50s 最大缓冲，兼顾秒开与流畅。
+        // 调为 1.5s 起播 / 15s 起播上限 / 50s 最大缓冲，兼顾秒开与流畅；
+        // 断流重缓冲阈值 3s，避免弱网下频繁卡顿。
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
                 /* maxBufferMs = */ 50_000,
-                /* bufferForPlaybackMs = */ 2_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 5_000
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 3_000
             )
             .build()
         val p = ExoPlayer.Builder(ctx)
@@ -812,21 +871,34 @@ object PlayerManager {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            _uiState.update {
-                it.copy(
-                    buffering = playbackState == Player.STATE_BUFFERING,
-                    error = null
-                )
+            // 新曲解析期间 player 里还是旧曲：旧曲的状态回调不要改写新曲的 buffering/error
+            // （例如旧曲 ENDED 会把 buffering 置 false，新曲其实还在解析）。
+            val curKey = _uiState.value.current?.key
+            val mediaKey = player?.currentMediaItem?.mediaId
+            val staleMedia = curKey != null && mediaKey != null && mediaKey != curKey
+            if (!staleMedia) {
+                _uiState.update {
+                    it.copy(
+                        buffering = playbackState == Player.STATE_BUFFERING,
+                        error = null
+                    )
+                }
             }
             // 队列由应用层管理（每次只 setMediaItem 单曲），
             // 播完不会自动切歌，必须在此监听 ENDED 主动推进——这是歌单无法连续播放的根因。
             if (playbackState == Player.STATE_ENDED) {
                 val pm = player ?: return
+                // 延迟到达的旧曲 ENDED：player 当前状态已不是 ENDED（新曲已提交/缓冲中）则忽略
+                if (pm.playbackState != Player.STATE_ENDED) return
                 val cur = pm.currentMediaItem?.mediaId
                 if (cur != null && pendingMediaId != null && cur != pendingMediaId) {
                     // 切歌/连点时旧曲目的 ENDED 延迟到达，忽略，避免误触发切歌逻辑
                     return
                 }
+                // 新曲解析期间 UI 已切到新曲（play() 立即更新），但 player 里还是旧曲：
+                // 旧曲此刻播完的 ENDED 不能按新曲的 queueIndex 推进队列（否则会跳过新曲）。
+                val uiKey = _uiState.value.current?.key
+                if (cur != null && uiKey != null && cur != uiKey) return
                 // 用户手动切歌后，旧曲目的 ENDED 事件不应推进队列（防误切）
                 if (skipRequested) {
                     skipRequested = false
@@ -838,7 +910,7 @@ object PlayerManager {
                 }
             }
             // READY 即时间线就绪：命中「试听截断」特征立即提前换源，不等掐断段播完
-            if (playbackState == Player.STATE_READY) {
+            if (playbackState == Player.STATE_READY && !staleMedia) {
                 // M20：起播耗时（play() → 首次 READY）。playStartMs>0 表示本会话尚未记录，
                 // 记录后清零，seek/暂停恢复再次进 READY 不会重复打点。
                 val t0 = playStartMs
@@ -928,8 +1000,11 @@ object PlayerManager {
             if (mediaItem == null) return
             // 以媒体自身 mediaId（plugin:id，与 entryKeyOf 同规则）定位条目，
             // 避免连点切歌提交期 queueIndex 已指向别的条目而把 current/历史/歌词写错。
+            // 先查当前索引（绝大多数场景 O(1)），未命中再全队列扫描。
             val wantId = mediaItem.mediaId
-            val entry = _uiState.value.queue.firstOrNull { entryKeyOf(it) == wantId } ?: return
+            val st = _uiState.value
+            val atIndex = st.queue.getOrNull(st.queueIndex)?.takeIf { entryKeyOf(it) == wantId }
+            val entry = atIndex ?: st.queue.firstOrNull { entryKeyOf(it) == wantId } ?: return
             val fav = playbackStore?.isFavorite(entry.raw) ?: false
             _uiState.update { it.copy(current = entry, isFavorite = fav) }
             playbackStore?.addHistory(entry.raw)
@@ -966,6 +1041,9 @@ object PlayerManager {
     /** 把播放器当前进度/歌词行/音量刷进 uiState（ticker 周期与 seek/discontinuity 共用）。 */
     private fun refreshTickState() {
         val p = player ?: return
+        // 切歌解析期间 player 里还是上一首：不要把旧曲进度/时长写进新曲的 UI 状态。
+        val cur = _uiState.value.current
+        if (cur != null && p.currentMediaItem?.mediaId != cur.key) return
         // lrcIndex 在 update 闭包内基于最新 lrcLines 计算：避免与 fetchLyric 并发写歌词时
         // 用旧快照的 lrcLines 算出的索引覆盖刚写进去的新歌词列表。
         _uiState.update {
@@ -1021,7 +1099,15 @@ object PlayerManager {
         val my = playSession.incrementAndGet()
         playStartMs = android.os.SystemClock.elapsedRealtime() // M20：起播耗时起点（含解析+缓冲）
         lastLyricKey = null // 新会话重置：重播/切歌后重试同一首歌时不再因旧 key 被跳过
-        skipRequested = false // 新会话开始：清除手动切歌标记，允许正常推进队列
+        // 新会话开始先置位：新曲解析期间旧曲可能恰好播完（ENDED 到达），
+        // 标记必须保持到新曲真正提交给 ExoPlayer 为止，否则旧曲 ENDED 会触发
+        // handleMediaEnded 再切一首（连按下一首跳两首 / 换源重试被旧曲结束打断）。
+        skipRequested = true
+        preloadTriggeredFor = null // 新曲开始：允许对本曲触发一次"下一首预加载"
+        // 立即把当前曲/队列写进 UI 状态（不等后台协程调度）：切歌瞬间标题/封面/高亮先变，
+        // 解析在后台继续；旧实现要等 Default 协程跑起来才更新，遥控连按时有明显延迟感。
+        val provided = queue?.takeIf { it.isNotEmpty() } ?: listOf(item)
+        val shownNow = provided.getOrNull(startIndex.coerceIn(0, provided.lastIndex)) ?: item
         if (!forceFallback) {
             fallbackTriedFor = null // 用户主动播放：重新给换源机会
             fallbackTriedCount = 0
@@ -1031,46 +1117,97 @@ object PlayerManager {
             shortPlayExclude.clear()
             playingVia = null       // 清掉上一首的实际取流插件，避免脏值误入新一首的排除集
             // 提示常驻到切歌：新会话开始先清掉上一首残留的歌词/换源提示
-            _uiState.update { it.copy(lyricNotice = null, sourceNotice = null) }
+            _uiState.update {
+                it.copy(
+                    current = shownNow,
+                    queue = provided,
+                    queueIndex = startIndex,
+                    error = null,
+                    lyricNotice = null,
+                    sourceNotice = null,
+                    // 来源标签随新会话更新：null=保留（切歌/续播），空串=清除
+                    sourceLabel = if (source == null) it.sourceLabel else source.ifBlank { null },
+                    // 新会话开始：换源标记复位，解析后再按实际取流插件回填
+                    playingVia = null,
+                    // 切歌瞬间清掉上一首的进度/歌词/缓冲态：避免新歌解析期间界面还显示
+                    // 上一首的歌词与进度，也避免旧进度触发新曲的预加载。
+                    positionMs = 0,
+                    durationMs = 0,
+                    bufferedPositionMs = 0,
+                    lrcIndex = -1,
+                    lrcLines = emptyList(),
+                    buffering = true
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    current = shownNow,
+                    queue = provided,
+                    queueIndex = startIndex,
+                    error = null,
+                    sourceLabel = if (source == null) it.sourceLabel else source.ifBlank { null },
+                    playingVia = null,
+                    positionMs = 0,
+                    durationMs = 0,
+                    bufferedPositionMs = 0,
+                    lrcIndex = -1,
+                    lrcLines = emptyList(),
+                    buffering = true
+                )
+            }
         }
+        // 队列内容/索引已变化：调度防抖写入恢复快照
+        scheduleResumeSave()
         scope.launch(Dispatchers.Default) {
             try {
                 // 快速连点时本协程可能已过期（更新的切歌请求接管）：必须先校验再写状态。
                 // 旧实现在守卫前写 current/queue，旧协程若晚调度会用旧歌覆盖新歌的 UI 状态。
                 if (my != playSession.get()) return@launch
-                preloadTriggeredFor = null // 新曲开始：允许对本曲触发一次"下一首预加载"
                 // 无封面且开启了兜底补全时，按 曲名/歌手 换成带 lrc.cx 回退封面的条目：
                 // QueueEntry.artwork 是不可变构造值，只能通过 copy 产生新条目，原地改 raw 无效。
                 // 必须把回退封面写进 queue：onMediaItemTransition 会用 queue[idx] 覆盖 current，
                 // 只改 current 会在起播后被空封面条目重新打回占位符（播放页依旧 ♪）
-                val provided = queue ?: listOf(item)
-                val effectiveQueue = provided.map { withFallbackArtwork(it) }
+                val effectiveQueue = effectiveQueueOf(provided)
                 val shown = effectiveQueue[startIndex.coerceIn(0, effectiveQueue.lastIndex)]
                 if (shown !== item) showLyricNotice("封面已用 lrc.cx 补充")
-                _uiState.update {
-                    it.copy(
-                        current = shown,
-                        queue = effectiveQueue,
-                        queueIndex = startIndex,
-                        error = null,
-                        // 来源标签随新会话更新：null=保留（切歌/续播），空串=清除
-                        sourceLabel = if (source == null) it.sourceLabel else source.ifBlank { null },
-                        // 新会话开始：换源标记复位，解析后再按实际取流插件回填
-                        playingVia = null
-                    )
+                if (effectiveQueue !== provided || shown !== shownNow) {
+                    _uiState.update {
+                        it.copy(current = shown, queue = effectiveQueue, queueIndex = startIndex)
+                    }
                 }
-                // 队列内容/索引已变化：调度防抖写入恢复快照
-                scheduleResumeSave()
                 val rt = runtime ?: error("PlayerManager runtime not attached")
-                // 预加载命中：本曲在上一首后半段已解析（含换源）过，直接复用可播放地址
+                // 预加载命中：本曲在上一首起播后已解析（含换源）过，直接复用可播放地址
                 // （音质一致、未过期、非 FLV）。forceFallback 时丢弃缓存（坏地址不复用）。
                 val key = entryKeyOf(item)
-                val cached = if (forceFallback) null else
+                var cached = if (forceFallback) null else
                     synchronized(preloadCache) { preloadCache.remove(key) }
                         ?.takeIf {
                             it.quality == quality &&
                                 android.os.SystemClock.elapsedRealtime() - it.atMs < PRELOAD_TTL_MS
                         }
+                // 预解析还在路上（用户提前按了下一首）：等它而不是再发一次 getMediaSource。
+                // 同平台共享粘性 lane，重复调用只会排在自己后面，等于白等两遍。
+                if (cached == null && !forceFallback) {
+                    val flight = synchronized(preloadInFlight) { preloadInFlight[key] }
+                        ?.takeIf { it.quality == quality }
+                    if (flight != null) {
+                        // 预解析自身已有 10s 预算：只等剩余时间，避免在它已超时后
+                        // 再白等一轮，然后才重新解析主源。
+                        val elapsed = android.os.SystemClock.elapsedRealtime() - flight.startedAt
+                        val waitMs = (PRIMARY_RESOLVE_TIMEOUT_MS - elapsed).coerceAtLeast(0L)
+                        if (waitMs > 0L) {
+                            cached = withTimeoutOrNull(waitMs) {
+                                flight.deferred.await()
+                            }?.takeIf {
+                                it.quality == quality &&
+                                    android.os.SystemClock.elapsedRealtime() - it.atMs < PRELOAD_TTL_MS
+                            }
+                        }
+                        if (my != playSession.get()) return@launch
+                        if (cached != null) synchronized(preloadCache) { preloadCache.remove(key) }
+                    }
+                }
                 val tooShortMeta = !meetsMinPlayDuration(item.raw)
                 val aggregate = com.tvmusic.config.MetaSettings.preferAggregate
                 // C 投机换源：主源解析的同时并行竞速探备选（未命中缓存且非换源重试时才需要）。
@@ -1157,10 +1294,7 @@ object PlayerManager {
 
                 val mediaItem = MediaItem.Builder()
                     .setUri(url) // 真实音源 URL（当前条目经插件解析）
-                    .setMediaId(
-                        "${item.plugin}:" +
-                            item.raw.optString("id", item.raw.optString("songmid", item.raw.optString("lid", "")))
-                    )
+                    .setMediaId(item.key)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle(item.title)
@@ -1196,6 +1330,8 @@ object PlayerManager {
                     p.setMediaItem(mediaItem)
                     p.prepare()
                     pendingMediaId = mediaItem.mediaId // 提交后记录本次媒体身份，transition 据此定位队列条目
+                    // 新曲已真正提交：此时才清除手动切歌标记，恢复正常的 ENDED 推进队列
+                    skipRequested = false
                     // 恢复播放：prepare 后先 seek 到上次进度再起播（未 ready 的 seek 会在 prepared 后生效）
                     if (startOffsetMs > 0) p.seekTo(startOffsetMs)
                     p.play()
@@ -1230,9 +1366,13 @@ object PlayerManager {
      */
     private suspend fun resolveMediaSource(
         rt: PluginRuntime, plugin: String, raw: JSONObject,
-        timeoutMs: Long = PRIMARY_RESOLVE_TIMEOUT_MS
+        timeoutMs: Long = PRIMARY_RESOLVE_TIMEOUT_MS,
+        allowExpand: Boolean = true
     ): JSONObject? = try {
-        when (val result = rt.callParallel(plugin, PluginMethod.MEDIA_SOURCE, listOf(raw.toString(), quality), timeoutMs = timeoutMs)) {
+        when (val result = rt.callParallel(
+            plugin, PluginMethod.MEDIA_SOURCE, listOf(raw.toString(), quality),
+            timeoutMs = timeoutMs, allowExpand = allowExpand
+        )) {
             is JSONObject -> result
             is NotImplementedError -> JSONObject()
             else -> (result as? JSONArray)?.optJSONObject(0) ?: JSONObject()
@@ -1434,8 +1574,10 @@ object PlayerManager {
         for (matched in matches) {
             if (my != playSession.get()) return null
             if (!meetsMinPlayDuration(matched)) continue
-            val media = resolveMediaSource(rt, platform, matched, timeoutMs = FALLBACK_CALL_TIMEOUT_MS)
-                ?: continue
+            val media = resolveMediaSource(
+                rt, platform, matched,
+                timeoutMs = FALLBACK_CALL_TIMEOUT_MS, allowExpand = false
+            ) ?: continue
             val url = media.optString("url")
             if (url.isBlank()) continue
             if (url.substringBefore('?').substringBefore('#').endsWith(".flv", ignoreCase = true)) continue
@@ -1451,6 +1593,9 @@ object PlayerManager {
      */
     private var specDeferred: Deferred<FallbackSource?>? = null
 
+    /** 投机换源的启动信号：主源失败时立即触发，否则等 [SPEC_FALLBACK_DELAY_MS] 超时。 */
+    private var specTrigger: CompletableDeferred<Unit>? = null
+
     @Volatile
     private var specKey: String? = null
 
@@ -1465,10 +1610,13 @@ object PlayerManager {
         specDeferred?.cancel()
         val key = entryKeyOf(item)
         specKey = key
+        val trigger = CompletableDeferred<Unit>()
+        specTrigger = trigger
         specDeferred = scope.async(Dispatchers.Default) {
-            // 延迟启动 + 主源成功即放弃：50+ 插件全量竞速会打满 QuickJS lane，
-            // 主源解析（10s 上限）被挤到排队，用户看到的就是「切歌卡顿」。
-            kotlinx.coroutines.delay(SPEC_FALLBACK_DELAY_MS)
+            // 主源失败信号立即放行；否则等 2.5s 超时再启动。主源解析期间不抢 lane：
+            // 50+ 插件全量竞速会打满 QuickJS lane，主源解析（10s 上限）被挤到排队，
+            // 用户看到的就是「切歌卡顿」。
+            withTimeoutOrNull(SPEC_FALLBACK_DELAY_MS) { trigger.await() }
             if (primaryOkSession == my || my != playSession.get()) return@async null
             val fb = tryFallbackSource(rt, item, my, silent = true, includeSelf = includeSelf)
             if (fb != null && my == playSession.get() && key == specKey) {
@@ -1496,6 +1644,8 @@ object PlayerManager {
         val spec = specDeferred
         val key = entryKeyOf(item)
         if (spec != null && specKey == key && exclude.isEmpty()) {
+            // 主源已确认失败：立即放行投机换源，不必再等满延迟窗口。
+            specTrigger?.complete(Unit)
             // 等待并行竞速结果（最长 12s）：不要取消，避免超时后白做一遍串行搜索。
             // 若结果在超时内到达则直接返回；超时则降级为串行重试。
             val early = runCatching { withTimeout(FALLBACK_RACE_MS) { spec.await() } }.getOrNull()
@@ -1528,7 +1678,10 @@ object PlayerManager {
         rt: PluginRuntime, platform: String, query: String, want: String
     ): List<JSONObject>? {
         val res = try {
-            rt.callParallel(platform, PluginMethod.SEARCH, listOf(query, "1", "music"), timeoutMs = FALLBACK_CALL_TIMEOUT_MS)
+            rt.callParallel(
+                platform, PluginMethod.SEARCH, listOf(query, "1", "music"),
+                timeoutMs = FALLBACK_CALL_TIMEOUT_MS, allowExpand = false
+            )
         } catch (e: Exception) {
             android.util.Log.w("PlayerManager", "fallback search failed on $platform ($query): ${e.message}")
             return null
@@ -1800,6 +1953,7 @@ object PlayerManager {
     private fun replayCurrent() {
         ticker.post {
             player?.let { p ->
+                skipRequested = false
                 p.seekTo(0)
                 p.playWhenReady = true
             }
@@ -1812,6 +1966,11 @@ object PlayerManager {
             val p = player ?: return@post
             if (p.isPlaying) p.pause() else p.play()
         }
+    }
+
+    /** 无条件恢复播放（媒体键 PLAY 用；已在播放时无副作用）。 */
+    fun resume() {
+        ticker.post { player?.play() }
     }
 
     /** 无条件暂停（退出应用时调用；playPause 在已暂停场景会误恢复播放）。 */
@@ -1875,6 +2034,10 @@ object PlayerManager {
         resumeSaver.postDelayed(saveResumeRunnable, 1000)
     }
 
+    /** 恢复快照的 raw 队列缓存：队列列表不变时复用同一 List，PlaybackStore 据此复用序列化结果。 */
+    private var resumeRawQueueSrc: List<QueueEntry>? = null
+    private var resumeRawQueue: List<JSONObject>? = null
+
     /**
      * 立即落盘当前播放快照（应用退出 / release 前调用，防抖等不及的场景）。
      * 必须在主线程调用（读取 player.currentPosition）。
@@ -1884,15 +2047,12 @@ object PlayerManager {
         val store = playbackStore ?: return
         val st = _uiState.value
         if (st.queue.isEmpty() || st.queueIndex !in st.queue.indices) return
-        val arr = JSONArray()
-        st.queue.forEach { arr.put(it.raw) }
-        val json = JSONObject()
-            .put("queue", arr)
-            .put("index", st.queueIndex)
-            .put("positionMs", player?.currentPosition ?: 0L)
-        // 来源标签一并落盘：退出重启恢复播放后，迷你播放器/播放页仍显示「插件 · 歌单」
-        if (!st.sourceLabel.isNullOrBlank()) json.put("sourceLabel", st.sourceLabel)
-        store.saveResume(json)
+        val rawQueue = if (st.queue === resumeRawQueueSrc) resumeRawQueue!! else
+            st.queue.map { it.raw }.also {
+                resumeRawQueueSrc = st.queue
+                resumeRawQueue = it
+            }
+        store.saveResume(rawQueue, st.queueIndex, player?.currentPosition ?: 0L, st.sourceLabel)
     }
 
     /** 启动时异步读取 resume.json（Application 调用，避免在主线程做文件 IO）。 */
@@ -1941,6 +2101,7 @@ object PlayerManager {
      *  清空换源预加载缓存与负缓存，释放内存；不影响正在播放的曲目。 */
     fun onTrimMemory() {
         synchronized(preloadCache) { preloadCache.clear() }
+        synchronized(preloadInFlight) { preloadInFlight.clear() }
         fallbackSearchCache.clear()
         aggregateCache.clear()
         android.util.Log.i("PlayerManager", "onTrimMemory: preload/fallback caches cleared")
@@ -1965,7 +2126,12 @@ object PlayerManager {
         equalizer = null
         bassBoost = null
         synchronized(preloadCache) { preloadCache.clear() }
+        synchronized(preloadInFlight) { preloadInFlight.clear() }
         preloadTriggeredFor = null
+        effectiveQueueSrc = null
+        effectiveQueueDst = null
+        resumeRawQueueSrc = null
+        resumeRawQueue = null
         fallbackSearchCache.clear()
         aggregateCache.clear()
         shortPlayExclude.clear()
@@ -2013,6 +2179,9 @@ object PlayerManager {
     @Volatile
     private var playStartMs = 0L
 
+    /** 歌词调用预算：歌词是可缺失的辅助信息，不配长超时。 */
+    private const val LYRIC_TIMEOUT_MS = 6_000L
+
     private fun fetchLyric(entry: QueueEntry) {
         val key = entryKeyOf(entry)
         if (key == lastLyricKey) return // 同一首的重复触发（transition + play 末尾）不重复占用引擎
@@ -2022,15 +2191,28 @@ object PlayerManager {
         lyricJob = scope.launch(Dispatchers.Default) {
             try {
                 val rt = runtime ?: return@launch
-                // 与 getMediaSource 同理：走粘性 home 引擎，避免挤占 primary。
-                // 歌词不是关键路径：15s 超时足够，避免无响应的 getLyric 长期占住引擎串行队列
-                val result = try {
-                    rt.callParallel(
-                        entry.plugin, PluginMethod.LYRIC, listOf(entry.raw.toString()),
-                        timeoutMs = 15_000
-                    )
-                } catch (_: Exception) {
-                    null
+                // 歌词不是关键路径：走 callBackground（空闲且已注册的非播放 lane），
+                // 绝不占用该平台的粘性播放 lane——否则用户切到下一首时，新曲的
+                // getMediaSource 会排在旧曲歌词后面（最长 15s），表现为「下一首卡顿」。
+                // 所有 lane 都忙时稍后重试，仍忙则放弃本次歌词（下次播放再取）。
+                var result: Any? = null
+                var attempt = 0
+                while (attempt < 3) {
+                    if (gen != lrcGeneration) return@launch
+                    val r = try {
+                        rt.callBackground(
+                            entry.plugin, PluginMethod.LYRIC, listOf(entry.raw.toString()),
+                            timeoutMs = LYRIC_TIMEOUT_MS
+                        )
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (r != null) {
+                        result = r
+                        break
+                    }
+                    attempt++
+                    if (attempt < 3) kotlinx.coroutines.delay(500)
                 }
                 if (gen != lrcGeneration) return@launch // 已切歌，丢弃过期歌词
                 var lines = result?.let { parseLyricResult(it) } ?: emptyList()
@@ -2056,6 +2238,31 @@ object PlayerManager {
                 }
             }
         }
+    }
+
+    /** 队列回退封面缓存：同一队列列表复用上次结果，避免每次切歌都全量 map 重建。 */
+    private var effectiveQueueSrc: List<QueueEntry>? = null
+    private var effectiveQueueDst: List<QueueEntry>? = null
+    private var effectiveQueueFallback: Boolean = false
+
+    @Synchronized
+    private fun effectiveQueueOf(provided: List<QueueEntry>): List<QueueEntry> {
+        val enabled = com.tvmusic.config.MetaSettings.isEnabled
+        if (!enabled) return provided
+        if (provided === effectiveQueueSrc && enabled == effectiveQueueFallback) {
+            effectiveQueueDst?.let { return it }
+        }
+        var changed = false
+        val mapped = provided.map { e ->
+            val w = withFallbackArtwork(e)
+            if (w !== e) changed = true
+            w
+        }
+        val out = if (changed) mapped else provided
+        effectiveQueueSrc = provided
+        effectiveQueueDst = out
+        effectiveQueueFallback = enabled
+        return out
     }
 
     /** 回退封面：条目无 artwork/coverImg 且开启补全时，返回带入 lrc.cx 合成封面地址的新条目。 */

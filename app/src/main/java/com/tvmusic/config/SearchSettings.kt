@@ -62,6 +62,28 @@ data class SearchSettings(
         }
 
         /**
+         * 用户优先级 + 运行时健康度的两段式排序（搜索发源顺序用）。
+         *
+         * 后台配置里**显式列出**的源保持用户顺序，绝不因健康分被打乱；未列出的源
+         * （含完全没配置时的全部源）按 [score] 从高到低稳定排序——已知失败率高、
+         * 最近延迟大的源排到队尾，首屏结果更早出来。
+         *
+         * 健康分来自 `PluginRuntime.fallbackScore`（失败率/超时率/最近延迟综合，
+         * 无调用记录给中性 60）。稳定排序保证同分时维持原有次序。
+         */
+        fun orderedByHealth(
+            sources: List<String>,
+            order: List<String>,
+            score: (String) -> Int
+        ): List<String> {
+            if (sources.size <= 1) return sources
+            val index = order.withIndex().associate { it.value to it.index }
+            val configured = sources.filter { it in index }.sortedBy { index[it] }
+            val rest = sources.filter { it !in index }.sortedByDescending(score)
+            return configured + rest
+        }
+
+        /**
          * 结果排序比较器。sortBy=default 或为空时返回稳定序（不改变原有顺序）。
          */
         fun <T> comparator(

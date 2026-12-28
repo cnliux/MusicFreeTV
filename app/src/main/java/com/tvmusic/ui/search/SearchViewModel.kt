@@ -423,11 +423,11 @@ class SearchViewModel(app: TvMusicApp) : ViewModel() {
             val records = (repository?.listEnabled() ?: emptyList())
                 .filter { it.info != null && it.loadError == null }
             val byPlatform = records.associateBy { it.info?.platform ?: it.name }
-            val ordered = SearchSettings.ordered(
+            val ordered = SearchSettings.orderedByHealth(
                 records.map { it.info?.platform ?: it.name }
                     .filter { filter.isEmpty() || it in filter },
                 cfg.sourceOrder
-            )
+            ) { runtime?.fallbackScore(it) ?: 60 }
             _phase.value = SearchPhase.Searching(0, ordered.size)
             val groupsArr = arrayOfNulls<SearchGroup>(ordered.size)
             val completed = java.util.concurrent.atomic.AtomicInteger(0)
@@ -448,7 +448,10 @@ class SearchViewModel(app: TvMusicApp) : ViewModel() {
                             group = null
                         } else {
                             group = try {
-                                val res = runtime?.callParallel(platform, PluginMethod.SEARCH, listOf(q, "1", type))
+                                val res = runtime?.callParallel(
+                                    platform, PluginMethod.SEARCH, listOf(q, "1", type),
+                                    timeoutMs = SEARCH_CALL_TIMEOUT_MS
+                                )
                                 if (my != session) return@launch
                                 if (res is NotImplementedError) {
                                     null
@@ -526,7 +529,10 @@ class SearchViewModel(app: TvMusicApp) : ViewModel() {
             val my = session
             try {
                 // 粘性 home 引擎：与聚合搜索同路由，避免翻页请求长期占用 primary 拖慢播放解析
-                val res = runtime?.callParallel(group.plugin, PluginMethod.SEARCH, listOf(q, next.toString(), type))
+                val res = runtime?.callParallel(
+                    group.plugin, PluginMethod.SEARCH, listOf(q, next.toString(), type),
+                    timeoutMs = SEARCH_CALL_TIMEOUT_MS
+                )
                 if (my != session) return@launch
                 val obj = res as? JSONObject
                 val arr = obj?.optJSONArray("data") ?: (res as? JSONArray)
@@ -558,7 +564,10 @@ class SearchViewModel(app: TvMusicApp) : ViewModel() {
             val my = session
             try {
                 // 粘性 home 引擎：与聚合搜索同路由，避免占用 primary 拖慢播放解析
-                val res = runtime?.callParallel(group.plugin, PluginMethod.SEARCH, listOf(q, "1", type))
+                val res = runtime?.callParallel(
+                    group.plugin, PluginMethod.SEARCH, listOf(q, "1", type),
+                    timeoutMs = SEARCH_CALL_TIMEOUT_MS
+                )
                 if (my != session) return@launch
                 val obj = res as? JSONObject
                 val arr = obj?.optJSONArray("data") ?: (res as? JSONArray)
@@ -696,7 +705,22 @@ class SearchViewModel(app: TvMusicApp) : ViewModel() {
         private const val MAX_HISTORY = 15
         /** 首批立即搜索的音源数；其余源短暂错峰，降低低配 TV 瞬时争抢。 */
         private const val SEARCH_FAST_BATCH = 3
-        private const val SEARCH_STAGGER_MS = 350L
+        /**
+         * 首批之后的错峰延迟。旧值 350ms 是一次性延迟（不是逐源累加），对并发几乎没有
+         * 抑制作用，却把首批之后的所有源整体推后 350ms；120ms 足以让前 3 个源先拿到
+         * 连接，又不会让其余源白等。
+         */
+        private const val SEARCH_STAGGER_MS = 120L
+        /**
+         * 单源搜索调用预算（含排队 + 执行）。
+         *
+         * 引擎层默认 60s（`JsEngine.timeoutMillis`），对一个**搜索请求**毫无意义：
+         * 引擎池只有 6~8 条 lane，一个不回包的源能把所在 lane 占满一分钟，同 lane
+         * 后面排队的源只能等到 queue timeout（表现为整源无结果）。
+         * 10s 与换源扫描的 `FALLBACK_CALL_TIMEOUT_MS=8s` 同一量级：真实源正常 0.3~3s
+         * 返回，超过 10s 的源在用户体验上已经等同于失败，早点释放 lane 收益更大。
+         */
+        private const val SEARCH_CALL_TIMEOUT_MS = 10_000L
         /** 拼音输入停顿多久后才惊动全部音源（每键都搜会打满 JS lane 与网络）。 */
         private const val PINYIN_DEBOUNCE_MS = 400L
         /** 一次拼音最多展开几个候选词。 */

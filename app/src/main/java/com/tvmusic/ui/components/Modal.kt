@@ -1,6 +1,7 @@
 package com.tvmusic.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -54,8 +55,10 @@ val ModalScrim = Color(0xAA000000)
 /** 弹层统一进场/退场动画：淡入 + 0.96 倍缩放。
  *  背景：全 App 12 处弹层逐字复制了 `enter = fadeIn() + scaleIn(initialScale = 0.96f)` /
  *  `exit = fadeOut() + scaleOut(targetScale = 0.96f)`，任何一次调参都要改 12 处。 */
-private val ModalEnter = fadeIn() + scaleIn(initialScale = 0.96f)
-private val ModalExit = fadeOut() + scaleOut(targetScale = 0.96f)
+private val ModalEnter = fadeIn(animationSpec = tween(180)) +
+    scaleIn(initialScale = 0.96f, animationSpec = tween(180))
+private val ModalExit = fadeOut(animationSpec = tween(140)) +
+    scaleOut(targetScale = 0.96f, animationSpec = tween(140))
 
 /**
  * 弹层进出容器：等价于 `AnimatedVisibility` + 统一缩放淡入淡出动画。
@@ -235,7 +238,7 @@ fun ModalCard(
             Column(
                 modifier = Modifier
                     .width(width)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(com.tvmusic.ui.theme.LocalThemeTokens.current.dialogRadius))
                     // 容器焦点仅作兜底 / D-pad 停留点，不再承担初始焦点。
                     // focusRequester 必须排在 focusable 之前，请求才能命中该节点。
                     .let {

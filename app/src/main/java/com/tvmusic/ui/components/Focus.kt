@@ -11,6 +11,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -64,6 +69,30 @@ fun Modifier.tvFocusFallback(fr: FocusRequester): Modifier {
         }
     }
     return this
+}
+
+/**
+ * 内容区最顶行按 UP：回到当前页签（子页无页签时回页面兜底目标）。
+ * 默认几何焦点搜索会按 x 坐标挑最近的页签，常出现「搜索页按 UP 跳到首页」
+ * 「设置页按 UP 跳到首页」等反直觉落点；这里统一改为当前页签。
+ */
+@Composable
+fun Modifier.focusUpToActiveTab(): Modifier {
+    val activeTab = LocalActiveTabFocus.current?.value
+    val fallback = LocalFocusFallback.current
+    return this.onPreviewKeyEvent { ev ->
+        if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionUp) {
+            val target = activeTab ?: fallback?.value
+            if (target != null) {
+                try {
+                    target.requestFocus()
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            } else false
+        } else false
+    }
 }
 
 /**

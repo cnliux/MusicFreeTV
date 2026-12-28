@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,11 +44,15 @@ import com.tvmusic.player.PlayerManager
 import com.tvmusic.player.QueueEntry
 import com.tvmusic.ui.components.Artwork
 import com.tvmusic.ui.components.BackTopBar
+import com.tvmusic.ui.components.ChipRow
 import com.tvmusic.ui.components.DialogTextButton
 import com.tvmusic.ui.components.EmptyState
 import com.tvmusic.ui.components.FilterChip
+import com.tvmusic.ui.components.focusUpToActiveTab
 import com.tvmusic.ui.components.GlassButton
 import com.tvmusic.ui.components.ModalCard
+import com.tvmusic.ui.components.SmallActionButton
+import com.tvmusic.ui.components.SongRow
 import com.tvmusic.ui.components.tvFocus
 import org.json.JSONObject
 import com.tvmusic.ui.components.ModalVisibility
@@ -76,6 +81,14 @@ fun MyListScreen(
     // 批量管理模式：勾选条目后一次性删除（历史 / 收藏专辑通用）
     var batchMode by rememberSaveable { mutableStateOf(false) }
     var checkedKeys by rememberSaveable(stateSaver = setStringSaver) { mutableStateOf(setOf<String>()) }
+    val newAlbumFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val moreFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val batchManageFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val selectAllFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var restoreBatchManageFocus by remember { mutableStateOf(false) }
+    val restoreFocus = com.tvmusic.ui.components.rememberModalFocusReturn()
+    var nameDialogOpener by remember { mutableStateOf<androidx.compose.ui.focus.FocusRequester?>(null) }
+    var showMoreDialog by rememberSaveable { mutableStateOf(false) }
 
     val queue = playerState.queue
     val isQueue = selectedListId == QUEUE_ID
@@ -97,28 +110,44 @@ fun MyListScreen(
     Column(Modifier.fillMaxSize()) {
         BackTopBar(title = "我的歌单", onBack = onBack)
 
-        LazyRow(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 6.dp),
+        ChipRow(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).focusUpToActiveTab(),
+            contentPadding = PaddingValues(horizontal = 28.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item(key = "__queue__") {
-                FilterChip("播放列表 (${queue.size})", isQueue, onClick = { selectedListId = QUEUE_ID })
-            }
-            item(key = "__history__") {
-                FilterChip("播放历史 (${history.size})", selectedListId == null, onClick = { selectedListId = null })
-            }
-            items(lists, key = { it.id }) { fl ->
+            FilterChip("播放列表 (${queue.size})", isQueue, onClick = { selectedListId = QUEUE_ID })
+            FilterChip("播放历史 (${history.size})", selectedListId == null, onClick = { selectedListId = null })
+            lists.forEach { fl ->
                 FilterChip("${fl.name} (${fl.items.size})", selectedListId == fl.id, onClick = { selectedListId = fl.id })
             }
-            item(key = "__add__") {
-                FilterChip("＋ 新建专辑", selected = false, onClick = { showNameDialog = "" })
-            }
+            FilterChip(
+                label = "＋ 新建专辑",
+                selected = false,
+                onClick = {
+                    nameDialogOpener = newAlbumFocus
+                    showNameDialog = ""
+                },
+                modifier = Modifier.focusRequester(newAlbumFocus)
+            )
         }
 
         // 切换页签时退出批量模式，避免勾选状态跨列表残留
         androidx.compose.runtime.LaunchedEffect(selectedListId) {
             batchMode = false
             checkedKeys = emptySet()
+        }
+
+        // 进入/退出批量模式时操作条按钮会整体替换，焦点必须显式落到新按钮上，
+        // 否则 Compose 会把焦点甩到顶栏页签（实测进入批量模式后焦点跳到「首页」）。
+        androidx.compose.runtime.LaunchedEffect(batchMode) {
+            if (batchMode) {
+                kotlinx.coroutines.delay(80)
+                runCatching { selectAllFocus.requestFocus() }
+            } else if (restoreBatchManageFocus) {
+                kotlinx.coroutines.delay(80)
+                runCatching { batchManageFocus.requestFocus() }
+                restoreBatchManageFocus = false
+            }
         }
 
         // 播放全部 + 当前专辑操作条（队列页签没有播放全部——它本身就是队列）
@@ -128,7 +157,31 @@ fun MyListScreen(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (!batchMode) {
+                if (batchMode) {
+                    val allChecked = list.isNotEmpty() && list.all { itemKey(it) in checkedKeys }
+                    SmallActionButton(
+                        label = if (allChecked) "取消全选" else "全选",
+                        modifier = Modifier.focusRequester(selectAllFocus)
+                    ) {
+                        checkedKeys = if (allChecked) emptySet() else list.map(::itemKey).toSet()
+                    }
+                    if (checkedKeys.isNotEmpty()) {
+                        SmallActionButton(label = "删除选中 (${checkedKeys.size})") {
+                            val targets = list.filter { itemKey(it) in checkedKeys }
+                            val lid = selectedListId
+                            if (lid != null) playback.removeFromList(lid, targets)
+                            else playback.removeHistory(targets)
+                            batchMode = false
+                            checkedKeys = emptySet()
+                            restoreBatchManageFocus = true
+                        }
+                    }
+                    SmallActionButton(label = "完成") {
+                        batchMode = false
+                        checkedKeys = emptySet()
+                        restoreBatchManageFocus = true
+                    }
+                } else {
                     GlassButton(
                         onClick = { playAll(list, currentList?.name ?: "播放记录") },
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 7.dp)
@@ -139,49 +192,18 @@ fun MyListScreen(
                             fontSize = 17.sp
                         )
                     }
-                }
-                SmallAction(if (batchMode) "取消多选" else "批量删除") {
-                    batchMode = !batchMode
-                    checkedKeys = emptySet()
-                }
-                // 一键清空当前列表（播放历史 / 收藏专辑）：两步确认防误触，
-                // 2.6 秒无操作自动复原（与远程页卸载确认同一套交互惯例）。
-                var confirmClear by rememberSaveable { mutableStateOf(false) }
-                androidx.compose.runtime.LaunchedEffect(confirmClear, selectedListId) {
-                    if (confirmClear) {
-                        kotlinx.coroutines.delay(2600)
-                        confirmClear = false
-                    }
-                }
-                SmallAction(if (confirmClear) "确认清空？" else "一键清空", danger = confirmClear) {
-                    if (confirmClear) {
-                        val lid = selectedListId
-                        if (lid == null) playback.clearHistory()
-                        else playback.removeFromList(lid, list)
+                    SmallActionButton(
+                        label = "批量管理",
+                        modifier = Modifier.focusRequester(batchManageFocus)
+                    ) {
+                        batchMode = true
                         checkedKeys = emptySet()
-                        confirmClear = false
-                    } else {
-                        confirmClear = true
                     }
-                }
-                if (batchMode) {
-                    SmallAction("全选") { checkedKeys = list.map(::itemKey).toSet() }
-                    if (checkedKeys.isNotEmpty()) {
-                        SmallAction("删除选中 (${checkedKeys.size})") {
-                            val targets = list.filter { itemKey(it) in checkedKeys }
-                            val lid = selectedListId
-                            if (lid != null) playback.removeFromList(lid, targets)
-                            else playback.removeHistory(targets)
-                            batchMode = false
-                            checkedKeys = emptySet()
-                        }
-                    }
-                }
-                if (!batchMode && currentList != null && currentList.id != PlaybackStore.DEFAULT_FAV_ID) {
-                    SmallAction("重命名") { showNameDialog = currentList.name }
-                    SmallAction("删除专辑") {
-                        playback.removeList(currentList.id)
-                        selectedListId = null
+                    SmallActionButton(
+                        label = "更多",
+                        modifier = Modifier.focusRequester(moreFocus)
+                    ) {
+                        showMoreDialog = true
                     }
                 }
             }
@@ -206,14 +228,31 @@ key = { i, e ->
                              "q-${e.plugin}-$id-$i"
                          }
                     ) { index, entry ->
-                        QueueRow(
+                        val isCurrent = index == playerState.queueIndex
+                        SongRow(
                             index = index,
                             title = entry.title,
-                            artist = entry.artist,
-                            plugin = entry.plugin,
+                            artist = "${entry.artist} · ${entry.plugin}",
                             artwork = entry.artwork,
-                            isCurrent = index == playerState.queueIndex,
-                            onPlay = { PlayerManager.skipTo(index) }
+                            onClick = { PlayerManager.skipTo(index) },
+                            containerColor = if (isCurrent) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surface,
+                            titleColor = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurface,
+                            subtitleColor = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            outerPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp),
+                            bodyPadding = PaddingValues(12.dp),
+                            bodyTrailing = {
+                                if (isCurrent) {
+                                    Text(
+                                        "正在播放",
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
                         )
                     }
                 }
@@ -237,25 +276,86 @@ key = { i, e ->
                     itemKey(item)
                 }) { item ->
                     val key = itemKey(item)
-                    HistoryRow(
-                        item = item,
-                        onPlay = { if (!batchMode) playItem(item, currentList?.name ?: "播放记录") },
-                        onRemove = {
-                            val lid = selectedListId
-                            if (lid != null) {
-                                playback.toggleFavorite(item, lid)
+                    val checked = key in checkedKeys
+                    val title = item.optString("title", "未知")
+                    val artist = item.optString("artist", "")
+                    val plugin = item.optString("platform", "")
+                    val artwork = item.optString("artwork", "").ifBlank { item.optString("coverImg", "") }
+                    SongRow(
+                        title = title,
+                        artist = "$artist · $plugin",
+                        artwork = artwork,
+                        onClick = {
+                            if (batchMode) {
+                                checkedKeys = if (key in checkedKeys) checkedKeys - key else checkedKeys + key
+                            } else {
+                                playItem(item, currentList?.name ?: "播放记录")
                             }
                         },
-                        showRemove = !batchMode && selectedListId != null,
-                        batchMode = batchMode,
-                        checked = key in checkedKeys,
-                        onToggleCheck = {
-                            checkedKeys = if (key in checkedKeys) checkedKeys - key else checkedKeys + key
+                        leading = {
+                            if (batchMode) {
+                                Text(
+                                    if (checked) "☑" else "☐",
+                                    fontSize = 20.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(end = 12.dp)
+                                )
+                            }
+                        },
+                        containerColor = if (checked) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(10.dp),
+                        outerPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp),
+                        bodyPadding = PaddingValues(12.dp),
+                        trailing = {
+                            if (!batchMode && selectedListId != null) {
+                                GlassButton(
+                                    onClick = {
+                                        val lid = selectedListId
+                                        if (lid != null) playback.toggleFavorite(item, lid)
+                                    },
+                                    modifier = Modifier.padding(start = 8.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) { _ ->
+                                    Text("移除", color = MaterialTheme.colorScheme.error, fontSize = 16.sp)
+                                }
+                            }
                         }
                     )
                 }
             }
         }
+    }
+
+    // 更多操作弹层：重命名 / 删除专辑 / 一键清空（清空保留两步确认）
+    ModalVisibility(showMoreDialog) {
+        MoreActionsDialog(
+            canRename = currentList != null && currentList.id != PlaybackStore.DEFAULT_FAV_ID,
+            canDeleteAlbum = currentList != null && currentList.id != PlaybackStore.DEFAULT_FAV_ID,
+            onDismiss = {
+                showMoreDialog = false
+                restoreFocus(moreFocus)
+            },
+            onClear = {
+                val lid = selectedListId
+                if (lid == null) playback.clearHistory()
+                else playback.removeFromList(lid, list)
+                checkedKeys = emptySet()
+                showMoreDialog = false
+                restoreFocus(moreFocus)
+            },
+            onRename = {
+                showMoreDialog = false
+                nameDialogOpener = moreFocus
+                showNameDialog = currentList?.name ?: ""
+            },
+            onDeleteAlbum = {
+                currentList?.let { playback.removeList(it.id) }
+                selectedListId = null
+                showMoreDialog = false
+                restoreFocus(moreFocus)
+            }
+        )
     }
 
     // 新建 / 重命名专辑对话框
@@ -264,7 +364,10 @@ key = { i, e ->
             AlbumNameDialog(
                 title = if (initial.isEmpty()) "新建收藏专辑" else "重命名专辑",
                 initial = initial,
-                onDismiss = { showNameDialog = null },
+                onDismiss = {
+                    showNameDialog = null
+                    restoreFocus(nameDialogOpener ?: newAlbumFocus)
+                },
                 onConfirm = { name ->
                     val trimmed = name.trim()
                     if (trimmed.isNotEmpty()) {
@@ -276,6 +379,7 @@ key = { i, e ->
                         }
                     }
                     showNameDialog = null
+                    restoreFocus(nameDialogOpener ?: newAlbumFocus)
                 }
             )
         }
@@ -284,180 +388,6 @@ key = { i, e ->
 
 private const val QUEUE_ID = "__queue__"
 
-@Composable
-private fun SmallAction(label: String, danger: Boolean = false, onClick: () -> Unit) {
-    GlassButton(
-        onClick = onClick,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-    ) { _ ->
-        Text(
-            label,
-            color = if (danger) androidx.compose.ui.graphics.Color(0xFFFF5A5A)
-            else MaterialTheme.colorScheme.primary,
-            fontSize = 17.sp
-        )
-    }
-}
-
-/** 专辑命名对话框：D-pad 可聚焦输入框与按钮，系统输入法输入名称。 */
-@Composable
-fun AlbumNameDialog(
-    title: String,
-    initial: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
-) {
-    var text by remember { mutableStateOf(initial) }
-    // 初始焦点给输入框（主要交互是命名）；不传时 ModalCard 回退到不可点击容器，OK 无反应
-    val inputFocus = remember { androidx.compose.ui.focus.FocusRequester() }
-    ModalCard(
-        title = title,
-        width = 480.dp,
-        onDismiss = onDismiss,
-        initialFocus = inputFocus,
-        bottomBar = {
-            DialogTextButton(
-                "确定",
-                onClick = { onConfirm(text) },
-                textColor = MaterialTheme.colorScheme.primary
-            )
-            DialogTextButton("取消", onClick = onDismiss)
-        }
-    ) {
-        BasicTextField(
-            value = text,
-            onValueChange = { text = it },
-            singleLine = true,
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusRequester(inputFocus)
-                .tvFocus(shapeOverride = RoundedCornerShape(8.dp))
-                .clip(RoundedCornerShape(8.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            decorationBox = { inner ->
-                if (text.isEmpty()) {
-                    Text("专辑名称", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
-                }
-                inner()
-            }
-        )
-    }
-}
-
-@Composable
-private fun QueueRow(
-    index: Int,
-    title: String,
-    artist: String,
-    plugin: String,
-    artwork: String,
-    isCurrent: Boolean,
-    onPlay: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (isCurrent) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surface
-            )
-            .tvFocus(shapeOverride = RoundedCornerShape(10.dp))
-            .clickable(onClick = onPlay)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = (index + 1).toString().padStart(2, '0'),
-            color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 14.sp,
-            modifier = Modifier.width(36.dp)
-        )
-        Artwork(artwork, Modifier.size(44.dp))
-        Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Text(
-                title, fontSize = 15.sp,
-                color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
-                else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "$artist · $plugin",
-                fontSize = 12.sp,
-                color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-        }
-        if (isCurrent) {
-            Text("正在播放", color = MaterialTheme.colorScheme.onPrimaryContainer, fontSize = 12.sp)
-        }
-    }
-}
-
-@Composable
-private fun HistoryRow(
-    item: JSONObject,
-    onPlay: () -> Unit,
-    onRemove: () -> Unit,
-    showRemove: Boolean,
-    batchMode: Boolean = false,
-    checked: Boolean = false,
-    onToggleCheck: () -> Unit = {}
-) {
-    val title = item.optString("title", "未知")
-    val artist = item.optString("artist", "")
-    val plugin = item.optString("platform", "")
-    val artwork = item.optString("artwork", "").ifBlank { item.optString("coverImg", "") }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (checked) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surface
-            )
-            .tvFocus(shapeOverride = RoundedCornerShape(10.dp))
-            .clickable(onClick = if (batchMode) onToggleCheck else onPlay)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (batchMode) {
-            Text(
-                if (checked) "☑" else "☐",
-                fontSize = 20.sp,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(end = 12.dp)
-            )
-        }
-        Artwork(artwork, Modifier.size(48.dp))
-        Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Text(title, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(
-                "$artist · $plugin",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        if (showRemove) {
-            GlassButton(
-                onClick = onRemove,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) { _ ->
-                Text("移除", color = MaterialTheme.colorScheme.error, fontSize = 16.sp)
-            }
-        }
-    }
-}
 
 /** 播放单首：把该条目作为单元素队列送入 PlayerManager。 */
 private fun playItem(item: JSONObject, sourceName: String) {

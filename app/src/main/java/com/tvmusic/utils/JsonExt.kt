@@ -82,9 +82,13 @@ fun JSONObject.firstObj(vararg keys: String): JSONObject? {
  * 补全 platform 字段（收藏/历史回放需要来源插件名，插件返回的裸条目通常不带）。
  * 已有非空 platform 或 plugin 为空白时原样返回，避免多余拷贝。
  */
-fun JSONObject.withPlatform(plugin: String): JSONObject =
-    if (optString("platform").isNotBlank() || plugin.isBlank()) this
-    else JSONObject(toString()).put("platform", plugin)
+fun JSONObject.withPlatform(plugin: String): JSONObject {
+    if (optString("platform").isNotBlank() || plugin.isBlank()) return this
+    // 原地补全而非 JSONObject(toString()) 复制：大歌单（上千首）逐条序列化+解析会卡主线程。
+    // 与 QueueEntry.init 的补全语义一致（raw 本就允许写入 platform）。
+    put("platform", plugin)
+    return this
+}
 
 /**
  * 宽松解析 JSON 对象文本：非法/空文本返回 null（替代各处 runCatching + ?: JSONObject() 样板）。

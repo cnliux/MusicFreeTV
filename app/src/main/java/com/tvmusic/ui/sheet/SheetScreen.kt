@@ -23,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,14 +35,15 @@ import com.tvmusic.ui.components.DialogTextButton
 import com.tvmusic.ui.components.ErrorBox
 import com.tvmusic.ui.components.LoadMoreFooter
 import com.tvmusic.ui.components.LoadingBox
-import com.tvmusic.ui.components.MusicRow
 import com.tvmusic.ui.components.PickFavDialog
+import com.tvmusic.ui.components.SongRow
 import com.tvmusic.ui.components.tvFocus
 import com.tvmusic.ui.components.withPlatform
 import org.json.JSONObject
 import com.tvmusic.ui.components.FavoriteButton
 import com.tvmusic.ui.components.ModalVisibility
 import com.tvmusic.ui.components.FavListPickRow
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable
 fun SheetScreen(
@@ -57,6 +59,17 @@ fun SheetScreen(
     val hasMore by viewModel.hasMore.collectAsState()
 
     val playback = TvMusicApp.from(LocalContext.current).playback
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    // 接近底部自动加载下一页（保留底部手动「加载更多」兜底；VM 侧有 loading/isEnd 防重入）
+    androidx.compose.runtime.LaunchedEffect(listState) {
+        androidx.compose.runtime.snapshotFlow {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last to info.totalItemsCount
+        }.distinctUntilChanged().collect { (last, total) ->
+            if (last >= 0 && total > 0 && last >= total - 6) viewModel.loadMore()
+        }
+    }
     val favorites by playback.favorites.collectAsState()
     // 收藏主键集合（任一收藏变化时重算），供行级 ♡ 状态判断
     val favKeys = remember(favorites) { playback.favoriteKeys() }
@@ -67,6 +80,11 @@ fun SheetScreen(
     var showCollectAll by remember { mutableStateOf(false) }
     // 单曲收藏弹层目标：null 表示未打开；点击行尾 ♡ 时填入待收藏曲目
     var pickFavItem by remember { mutableStateOf<JSONObject?>(null) }
+    // 打开单曲收藏弹层的 ♡ 按钮焦点：关闭弹层后归还到它，而不是跳到顶栏「全部收藏」
+    var pickFavFocus by remember { mutableStateOf<androidx.compose.ui.focus.FocusRequester?>(null) }
+    val favAllFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val restoreFocus = com.tvmusic.ui.components.rememberModalFocusReturn()
+    val fallbackFocus = com.tvmusic.ui.components.LocalFocusFallback.current?.value
 
     Column(Modifier.fillMaxSize()) {
         BackTopBar(
@@ -80,7 +98,11 @@ fun SheetScreen(
                         onClick = viewModel::playAll,
                         textColor = MaterialTheme.colorScheme.primary
                     )
-                    DialogTextButton("♡ 全部收藏", onClick = { showCollectAll = true })
+                    DialogTextButton(
+                        "♡ 全部收藏",
+                        onClick = { showCollectAll = true },
+                        modifier = Modifier.focusRequester(favAllFocus)
+                    )
                 }
             }
         )
@@ -88,42 +110,41 @@ fun SheetScreen(
         when {
             loading -> LoadingBox()
             error != null && entries.isEmpty() -> ErrorBox(error, onRetry = viewModel::retry)
-            else -> LazyColumn(Modifier.fillMaxSize()) {
+            else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                 item(key = "header") {
                     DetailHeader(
                         artwork = artwork,
                         title = title,
-                        count = entries.size
+                        count = entries.size,
+                        source = viewModel.pluginName
                     )
                 }
                 // key 拼 index 兜底：翻页边界同曲会导致 primaryKey 重复，违反 Lazy 列表唯一 key 规则（R1）
                 itemsIndexed(entries, key = { i, item -> "${i}_${playback.primaryKey(item)}" }) { index, item ->
                     val key = playback.primaryKey(item)
                     val fav = key in favKeys
-                    // 收藏按钮与 MusicRow 并列为兄弟焦点节点，避免整行 clickable 内部再嵌套独立焦点（D-pad 可达性）
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // MusicRow 无 modifier 参数且内部 fillMaxWidth，外层用 Box(weight) 约束宽度给收藏按钮留位
-                        Box(Modifier.weight(1f)) {
-                            MusicRow(
-                                index = index,
-                                title = item.optString("title"),
-                                artist = item.optString("artist"),
-                                album = item.optString("album"),
-                                onClick = { viewModel.play(index) }
+                    val heartFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+                    // 统一 SongRow：可点击主体 + 收藏按钮兄弟节点（避免嵌套焦点）
+                    SongRow(
+                        index = index,
+                        title = item.optString("title"),
+                        artist = item.optString("artist"),
+                        album = item.optString("album"),
+                        onClick = { viewModel.play(index) },
+                        outerPadding = PaddingValues(horizontal = 28.dp, vertical = 4.dp),
+                        trailing = {
+                            FavoriteButton(
+                                favorited = fav,
+                                onClick = {
+                                    pickFavFocus = heartFocus
+                                    pickFavItem = savableEntries[index]
+                                },
+                                modifier = Modifier.padding(start = 8.dp).focusRequester(heartFocus),
+                                iconSize = 18.sp,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
-                        // 单曲收藏：弹出收藏夹选择（可加入任意自定义收藏夹）
-                        FavoriteButton(
-                            favorited = fav,
-                            onClick = { pickFavItem = savableEntries[index] },
-                            modifier = Modifier.padding(end = 28.dp),
-                            iconSize = 18.sp,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
+                    )
                 }
                 item(key = "footer") {
                     LoadMoreFooter(
@@ -143,7 +164,10 @@ fun SheetScreen(
             entries = savableEntries,
             playback = playback,
             sheetName = title, // 预填歌单名到新建收藏夹输入框，不自动新建
-            onDismiss = { showCollectAll = false }
+            onDismiss = {
+                showCollectAll = false
+                restoreFocus(favAllFocus)
+            }
         )
     }
     ModalVisibility(pickFavItem != null) {
@@ -151,14 +175,17 @@ fun SheetScreen(
             PickFavDialog(
                 item = item,
                 playback = playback,
-                onDismiss = { pickFavItem = null }
+                onDismiss = {
+                    pickFavItem = null
+                    restoreFocus(pickFavFocus ?: if (entries.isNotEmpty()) favAllFocus else fallbackFocus)
+                }
             )
         }
     }
 }
 
 @Composable
-private fun DetailHeader(artwork: String, title: String, count: Int) {
+private fun DetailHeader(artwork: String, title: String, count: Int, source: String = "") {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -172,7 +199,7 @@ private fun DetailHeader(artwork: String, title: String, count: Int) {
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "共 $count 首",
+                text = if (source.isNotBlank()) "来源 $source · 共 $count 首" else "共 $count 首",
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)

@@ -1462,13 +1462,21 @@ class RemoteConfigService : Service() {
         return s
     }
 
-    private fun playerStatusJson(): JSONObject {
-        val st = com.tvmusic.player.PlayerManager.uiState.value
-        val cur = st.current
-        val favKeys = favTitleKeys()
-        val queue = JSONArray()
-        st.queue.forEachIndexed { i, e ->
-            queue.put(
+    /** 队列 JSON 缓存：SSE 每秒组帧，队列/收藏不变时复用，避免大歌单每秒重建上千个 JSONObject。 */
+    private var queueJsonRef: List<com.tvmusic.player.QueueEntry>? = null
+    private var queueJsonFavRef: Set<String>? = null
+    private var queueJsonCache: JSONArray? = null
+
+    @Synchronized
+    private fun queueJsonFor(
+        queue: List<com.tvmusic.player.QueueEntry>,
+        favKeys: Set<String>
+    ): JSONArray {
+        val cached = queueJsonCache
+        if (cached != null && queueJsonRef === queue && queueJsonFavRef === favKeys) return cached
+        val arr = JSONArray()
+        queue.forEachIndexed { i, e ->
+            arr.put(
                 JSONObject()
                     .put("index", i)
                     .put("title", e.title)
@@ -1477,6 +1485,17 @@ class RemoteConfigService : Service() {
                     .put("faved", favKeys.contains(matchKeyOf(e.title, e.artist)))
             )
         }
+        queueJsonRef = queue
+        queueJsonFavRef = favKeys
+        queueJsonCache = arr
+        return arr
+    }
+
+    private fun playerStatusJson(): JSONObject {
+        val st = com.tvmusic.player.PlayerManager.uiState.value
+        val cur = st.current
+        val favKeys = favTitleKeys()
+        val queue = queueJsonFor(st.queue, favKeys)
         return JSONObject()
             .put("ok", true)
             .put("playing", st.isPlaying)

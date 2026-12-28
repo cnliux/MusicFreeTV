@@ -24,6 +24,7 @@ import com.tvmusic.ui.components.ErrorBox
 import com.tvmusic.ui.components.FilterChip
 import com.tvmusic.ui.components.LoadingBox
 import com.tvmusic.ui.components.MediaCard
+import com.tvmusic.ui.components.SectionHeader
 import com.tvmusic.model.DetailKind
 import com.tvmusic.model.DetailTarget
 import org.json.JSONObject
@@ -62,18 +63,17 @@ fun TopListScreen(
 
         when {
             loading && groups.isEmpty() -> LoadingBox()
-            groups.isEmpty() -> ErrorBox(error, onRetry = viewModel::retry)
+            groups.isEmpty() -> EmptyState(
+                message = error ?: "该音源暂无排行榜",
+                actionLabel = "重试",
+                onAction = { viewModel.retry() }
+            )
             else -> LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp)
             ) {
                 itemsIndexed(groups, key = { i, group -> "$i-${group.title}" }) { i, group ->
-                    Text(
-                        text = group.title,
-                        fontSize = 19.sp,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.padding(start = 28.dp, top = 14.dp, bottom = 6.dp)
-                    )
+                    SectionHeader(group.title)
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 28.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)

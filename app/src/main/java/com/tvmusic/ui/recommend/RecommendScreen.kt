@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.tvmusic.ui.components.BackTopBar
+import com.tvmusic.ui.components.ChipRow
 import com.tvmusic.ui.components.EmptyState
 import com.tvmusic.ui.components.FilterChip
 import com.tvmusic.ui.components.LoadMoreFooter
@@ -85,14 +86,11 @@ fun RecommendScreen(
         )
 
         // 标签行（pinned + 全部分组标签；默认标签 = { id: "", title: "默认" }）
-        LazyRow(
+        ChipRow(
             contentPadding = PaddingValues(horizontal = 28.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(
-                items = tags,
-                key = { "tag-${it.id}" }
-            ) { tag ->
+            tags.forEach { tag ->
                 FilterChip(
                     label = tag.title,
                     selected = tag.id == selectedTag.id,
